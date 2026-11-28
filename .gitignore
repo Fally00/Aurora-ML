@@ -23,7 +23,6 @@ dist/
 
 # Generated / local datasets
 Data/datasets/*.csv
-!Data/datasets/Laptop_Motherboard_Health_Monitoring_Dataset.csv
 
 # Environment
 .env
