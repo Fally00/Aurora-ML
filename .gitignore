@@ -6,6 +6,7 @@ __pycache__/
 *.so
 
 # Runtime CSV outputs
+Data/datasets/*.csv
 Data/db/
 Data/scenario_runs/
 build/
