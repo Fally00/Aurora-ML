@@ -2,25 +2,24 @@
 
 Aurora is a passive system telemetry and file/Event Log watcher in the SIT-Py repository. Its Textual terminal app displays live system measurements and alerts; telemetry and observations are stored in SQLite. It does not execute, modify, quarantine, or delete watched files, and it does not automatically remediate anything.
 
-The repository also contains the earlier SIT-Py machine-learning prototype. Its `main.py` and retraining entry points are separate from Aurora's CLI.
 
 ## Project status
 
 | Phase | Status |
 |---|---|
-| 1. Repository and ML pipeline cleanup | Implemented; the legacy ML tests are in `tests/`. |
+| 1. Repository cleanup | Legacy SIT-Py ML code removed. |
 | 2. Collector v2 and SQLite telemetry | Implemented with mocked tests. Real 10-minute sensor acceptance on target hardware is pending. |
 | 3. Module B file and Event Log monitor | Implemented with rule, storage, and mocked Event Log tests. |
 | 4. CLI and packaging | Textual dashboard, plain CLI mode, and one-file PyInstaller build. |
 | 5. Tests and evaluation tools | Automated tests cover the Textual pilot, CLI lifecycle, collector, monitor, storage, and evaluation scripts. Live sensor acceptance and overhead measurements are still pending. |
 
-The Aurora workload classifier and resource-abuse detector are interfaces only; no ML detector is enabled in Aurora.
+Aurora does not include an ML detector yet.
 
 ## Requirements
 
 - Windows 10 or 11, 64-bit, for filesystem notifications and the packaged executable.
-- Python 3.12 64-bit is recommended for this repository's pinned NumPy and scikit-learn versions. Their Windows wheels include CPython 3.12 builds: [NumPy 1.26.4](https://pypi.org/project/numpy/1.26.4/) and [scikit-learn 1.5.1](https://pypi.org/project/scikit-learn/1.5.1/).
-- Install the packages from `requirements.txt`. This includes watchdog, psutil, PyInstaller, Rich, Textual, and the legacy ML packages.
+- Python 3.12 64-bit is recommended.
+- Install the runtime packages from `requirements.txt`.
 - NVIDIA GPU measurements require an installed NVIDIA driver. Run `python -m Data.verify_nvml` to inspect NVML access. CPU package temperature and clocks are optional and require LibreHardwareMonitor running with its WMI interface enabled.
 - Administrator rights are only needed for Windows Event Log clear subscriptions (Security event 1102 and System event 104). File watching and telemetry continue without elevation; one warning is logged when Event Log access is unavailable.
 
@@ -93,8 +92,7 @@ Supported tags are `idle`, `gaming`, `compile`, `browsing`, and `stress`.
 collector sample output. `alerts` prints
 recent records from SQLite as severity, timestamp, and title; `status`
 prints a labeled system report and database counts, with `N/A` for
-unavailable sensors. The CLI path does not load the legacy machine-learning
-models.
+unavailable sensors.
 
 For standalone collection or monitoring, run `python -m Data.collector_v2`
 or `python -m Data.file_monitor`. Do not run these alongside the CLI `run`
@@ -121,13 +119,14 @@ present and otherwise uses the first `python` on `PATH`:
 .\build_aurora.ps1
 ```
 
-The one-file console executable is written to `dist\Aurora.exe`. The PyInstaller recipe is [Aurora.spec](Aurora.spec); it collects Textual's hidden imports and keeps `sklearn` excluded. Build and runtime data are ignored by Git. The packaged database and workload tag are stored under `%LOCALAPPDATA%\Aurora\Data`, outside PyInstaller's temporary extraction directory. Run elevated only if you need Security/System Event Log clear subscriptions. It does not request elevation or change system settings.
+The one-file console executable is written to `dist\Aurora.exe`. The PyInstaller recipe is [Aurora.spec](Aurora.spec); it collects Textual's hidden imports. Build and runtime data are ignored by Git. The packaged database and workload tag are stored under `%LOCALAPPDATA%\Aurora\Data`, outside PyInstaller's temporary extraction directory. Run elevated only if you need Security/System Event Log clear subscriptions. It does not request elevation or change system settings.
 
 ## Tests and evaluation
 
-Run the unit suite:
+Install development dependencies and run the unit suite:
 
 ```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
 .\.venv\Scripts\python.exe -m pytest tests -q
 ```
 
@@ -163,25 +162,13 @@ Measure a running Aurora process against the budget of average CPU below 1% and 
 
 - Source checkout: SQLite telemetry and alerts are in `Data/db/aurora_metrics.db`. Daily telemetry tables are retained for seven days; alert records are kept separately in the same database.
 - Packaged app: runtime files are in `%LOCALAPPDATA%\Aurora\Data`.
-- Model artifacts for the legacy ML prototype are stored outside the checkout by default at `~/.sit-py/models`. Set `SITPY_MODELS_DIR` to use another directory. Model files require matching SHA-256 sidecars before they are loaded.
 - `AURORA_MACHINE_ID` sets the Collector v2 machine identifier; the default is `laptop`.
-- Runtime output under `Data/db`, `Data/scenario_runs`, CSV logs, and trained models is local and ignored by Git.
-
-## Legacy SIT-Py prototype
-
-These entry points are independent of Aurora's CLI:
-
-```powershell
-.\.venv\Scripts\python.exe main.py
-.\.venv\Scripts\python.exe pipeline/retrain.py --force
-```
-
-The prototype has anomaly, workload, and resource-prediction models. Its trained artifact loader verifies sidecar hashes. If artifacts are absent or invalid, the prototype may use its available fallback behavior; train/retrain artifacts before expecting trained predictions. This legacy pipeline uses its own CSV telemetry path and is not used by Aurora.
+- Runtime output under `Data/db`, `Data/scenario_runs`, and CSV logs is local and ignored by Git.
 
 ## Repository map
 
 ```text
-Core/         Schemas, alerts, legacy models, and Aurora model interfaces
+Core/         Aurora schemas, alerts, and workload interface
 Data/         Collector v2, SQLite storage, Module B, watcher configuration
 scripts/      Scenario runner, alert metrics, and overhead sampler
 tests/        Unit tests (including mocked Windows API tests)

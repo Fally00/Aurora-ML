@@ -1,7 +1,10 @@
 """Rule, exclusion, burst, and file hashing tests for Module B."""
 
 import hashlib
+import os
 from pathlib import Path
+
+import pytest
 
 from Data.file_monitor import (
     DEFAULT_CONFIG_PATH,
@@ -56,6 +59,7 @@ def test_exclusion_rules_include_temp_executable_exception(tmp_path):
     assert not is_excluded_path(str(tmp_path / "Temp" / "sample.exe"), config)
 
 
+@pytest.mark.skipif(os.name != "nt", reason="checks the Windows venv executable path")
 def test_default_config_excludes_aurora_and_python_runtime_paths(tmp_path):
     config = MonitorConfig.from_file(DEFAULT_CONFIG_PATH)
     repo_root = Path(__file__).resolve().parents[1]
