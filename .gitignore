@@ -5,24 +5,11 @@ __pycache__/
 *.pyd
 *.so
 
-# Trained model artifacts contain executable pickle data and stay local.
-Models/*.pkl
-Models/*.pkl.sha256
-~/.sit-py/models/
-*.sha256
-
 # Runtime CSV outputs
-Data/live_metrics*.csv
-Data/sit_log*.csv
-Data/retrain_log.csv
-Data/preprocessed/
 Data/db/
 Data/scenario_runs/
 build/
 dist/
-
-# Generated / local datasets
-Data/datasets/*.csv
 
 # Environment
 .env
@@ -42,9 +29,6 @@ Thumbs.db
 # Runtime state / coverage
 .coverage
 Data/workload_tag.txt
-
-# Misplaced config
-github/.gitattributes
 
 # Logs
 *.log

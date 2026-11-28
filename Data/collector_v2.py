@@ -45,8 +45,6 @@ from config import (
     SCHEMA_VERSION,
     WORKLOAD_TAG_FILE,
     VALID_WORKLOAD_TAGS,
-    NVML_WARNING_LOGGED,
-    LHM_WARNING_LOGGED,
 )
 from Core.schema_v2 import SystemSnapshotV2, ProcessInfo
 from Data.storage import get_db
