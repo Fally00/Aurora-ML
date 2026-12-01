@@ -28,6 +28,7 @@ from Data.collector_v2 import (
     set_workload_tag,
     take_snapshot,
     _apply_rolling_features,
+    run_collector,
 )
 from Core.schema_v2 import SystemSnapshotV2, ProcessInfo
 from config import VALID_WORKLOAD_TAGS, WORKLOAD_TAG_FILE
@@ -472,6 +473,19 @@ class TestWorkloadTag:
         assert result is True
         assert get_workload_tag() == "gaming"
 
+    def test_set_workload_tag_reports_write_failure(self, tmp_path, monkeypatch, caplog):
+        import Data.collector_v2 as collector_module
+
+        monkeypatch.setattr(
+            collector_module,
+            "WORKLOAD_TAG_FILE",
+            str(tmp_path / "missing" / "workload_tag.txt"),
+        )
+
+        assert set_workload_tag("browsing") is False
+        assert get_workload_tag() == "idle"
+        assert "Could not save workload tag" in caplog.text
+
     def test_valid_workload_tags_constant(self):
         """VALID_WORKLOAD_TAGS should contain expected values."""
         expected = {"idle", "gaming", "compile", "browsing", "stress"}
@@ -501,6 +515,42 @@ def test_rolling_buffers_are_bounded_and_populate_features(monkeypatch):
     assert snapshots[-1].ram_rolling_mean == 45
     assert snapshots[-1].bw_rolling_mean == 250
     assert snapshots[-1].bw_spike == 1.2
+
+
+def test_collector_wait_can_be_interrupted(monkeypatch):
+    import Data.collector_v2 as collector
+
+    class StopAfterWait:
+        stopped = False
+
+        def is_set(self):
+            return self.stopped
+
+        def wait(self, timeout):
+            assert timeout > 0
+            self.stopped = True
+            return True
+
+    class Storage:
+        def __init__(self):
+            self.batches = []
+
+        def prune_old_data(self):
+            pass
+
+        def insert_batch(self, snapshots):
+            self.batches.append(snapshots)
+
+    stop_event = StopAfterWait()
+    storage = Storage()
+    monkeypatch.setattr(collector, "get_db", lambda: storage)
+    monkeypatch.setattr(collector, "take_snapshot", SystemSnapshotV2)
+    monkeypatch.setattr(collector.time, "sleep", lambda _: pytest.fail("used uninterruptible sleep"))
+
+    run_collector(verbose=False, stop_event=stop_event)
+
+    assert len(storage.batches) == 1
+    assert len(storage.batches[0]) == 1
 
 
 class TestTakeSnapshot:

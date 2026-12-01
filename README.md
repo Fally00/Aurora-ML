@@ -152,6 +152,22 @@ Score a completed run with its run directory:
 
 The metrics output includes precision, recall, F1, and false alarms per hour. By default, false alarms per hour uses the scenario run's elapsed time; `--observation-hours` can provide a longer observation period.
 
+Export collected telemetry for a future workload or anomaly model:
+
+```powershell
+.\.venv\Scripts\python.exe -m scripts.export_training_data --output Data/training\telemetry.csv
+```
+
+The export contains numeric CPU, memory, disk, network, GPU, rolling, and workload-tag fields from Aurora's SQLite tables. It does not train or activate a model.
+
+Preprocess downloaded SWEAT and CICIDS 2017 archives plus Aurora telemetry:
+
+```powershell
+.\.venv\Scripts\python.exe -m scripts.preprocess_datasets
+```
+
+The command writes task-specific and combined CSV tables under `Data/datasets/`, plus `preprocessing_manifest.json` with source provenance and row counts. It does not train or activate models.
+
 Measure a running Aurora process against the budget of average CPU below 1% and peak RSS below 150 MB:
 
 ```powershell

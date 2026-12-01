@@ -338,11 +338,12 @@ def set_workload_tag(tag: str) -> bool:
     if tag not in VALID_WORKLOAD_TAGS:
         return False
     with _workload_tag_lock:
-        _workload_tag = tag
         try:
             Path(WORKLOAD_TAG_FILE).write_text(tag)
-        except Exception:
-            pass
+        except OSError as exc:
+            LOGGER.warning("Could not save workload tag: %s", exc)
+            return False
+        _workload_tag = tag
     return True
 
 
@@ -498,14 +499,14 @@ def run_collector(
 
     db = get_db()
     db.prune_old_data()
-    start_time = time.time()
+    start_time = time.monotonic()
     snapshot_num = 0
     buffer: List[SystemSnapshotV2] = []
     last_flush = time.monotonic()
 
     try:
         while stop_event is None or not stop_event.is_set():
-            loop_start = time.time()
+            loop_start = time.monotonic()
 
             snap = take_snapshot()
             buffer.append(snap)
@@ -534,7 +535,7 @@ def run_collector(
                 if verbose:
                     print(f"  -> flushed {snapshot_num} rows to SQLite")
 
-            if duration_seconds and (time.time() - start_time) >= duration_seconds:
+            if duration_seconds and time.monotonic() - start_time >= duration_seconds:
                 if verbose:
                     print(f"[Collector] Duration reached ({duration_seconds}s), stopping.")
                 break
@@ -542,10 +543,13 @@ def run_collector(
                 break
 
             # Sleep to maintain 1s interval
-            elapsed = time.time() - loop_start
+            elapsed = time.monotonic() - loop_start
             sleep_time = max(0, POLL_INTERVAL_V2 - elapsed)
             if sleep_time > 0:
-                time.sleep(sleep_time)
+                if stop_event is None:
+                    time.sleep(sleep_time)
+                else:
+                    stop_event.wait(sleep_time)
 
     except KeyboardInterrupt:
         if verbose:

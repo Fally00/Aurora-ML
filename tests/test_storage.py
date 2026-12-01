@@ -352,12 +352,13 @@ class TestMetricsDB:
             assert dropped >= 1
 
     def test_thread_safety(self):
-        """Test concurrent inserts from multiple threads."""
+        """Concurrent threads sharing one instance create the daily table safely."""
         errors = []
+        barrier = threading.Barrier(5)
 
         def worker(thread_id: int):
             try:
-                db = MetricsDB(self.db_path)
+                barrier.wait()
                 for i in range(10):
                     snap = SystemSnapshotV2(
                         timestamp=f"2024-01-01 12:00:{i:02d}",
@@ -378,9 +379,11 @@ class TestMetricsDB:
                         collector_cpu_pct=0.5,
                         collector_rss_mb=45.0,
                     )
-                    db.insert(snap)
+                    self.db.insert(snap)
             except Exception as e:
                 errors.append((thread_id, e))
+            finally:
+                self.db.close()
 
         threads = [threading.Thread(target=worker, args=(i,)) for i in range(5)]
         for t in threads:
@@ -479,6 +482,40 @@ class TestAlertStorage:
         assert rows[0].module == "module_b"
         assert rows[0].severity == "warning"
         assert self.db.get_alerts(include_dismissed=False)[0].dismissed is False
+
+    def test_concurrent_alert_repeats_are_grouped_atomically(self):
+        thread_count = 8
+        barrier = threading.Barrier(thread_count)
+        errors = []
+
+        def record(index):
+            try:
+                barrier.wait()
+                self.db.record_alert(
+                    Alert(
+                        module="module_b",
+                        severity="warning",
+                        title="Repeated event",
+                        signals={"repeat": index},
+                    ),
+                    dedupe_key="concurrent-event",
+                    cooldown_seconds=60,
+                )
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                self.db.close()
+
+        threads = [threading.Thread(target=record, args=(index,)) for index in range(thread_count)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        assert not errors
+        alerts = self.db.get_alerts()
+        assert len(alerts) == 1
+        assert alerts[0].grouped_count == thread_count
 
     def test_dismiss_feedback_and_file_hash_observation(self):
         alert = Alert(
