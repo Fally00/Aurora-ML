@@ -1,6 +1,9 @@
-import pytest
+import csv
 import json
 import sqlite3
+import zipfile
+
+import pytest
 
 from scripts.alert_metrics import evaluate_run, evaluate_scenarios
 from scripts.overhead import summarize_samples
@@ -8,7 +11,12 @@ from scripts.run_scenarios import validate_scenario_request
 from scripts.export_training_data import export_training_csv
 from Data.storage import MetricsDB
 from Core.schema_v2 import SystemSnapshotV2
-from scripts.preprocess_datasets import classify_network_label, process_sweat
+from scripts.preprocess_datasets import (
+    _assign_group_splits,
+    classify_network_label,
+    process_cicids,
+    process_sweat,
+)
 
 
 def test_network_labels_are_normalized():
@@ -16,6 +24,60 @@ def test_network_labels_are_normalized():
     assert classify_network_label("DoS Hulk") == ("attack", "dos")
     assert classify_network_label("FTP-Patator") == ("attack", "brute_force")
     assert classify_network_label("PortScan") == ("attack", "port_scan")
+
+
+def test_small_group_sets_do_not_create_empty_validation_splits():
+    assert _assign_group_splits(["one", "two"]) == {"one": "train", "two": "train"}
+
+
+def test_sweat_export_keeps_run_provenance_and_group_splits(tmp_path):
+    archive_path = tmp_path / "sweat.zip"
+    output = tmp_path / "sweat.csv"
+    source_files = [
+        f"preprocessed_data/Infra-A/cpu-1/cpu-1_data_{index:02}.csv"
+        for index in range(1, 4)
+    ]
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        for source_file in source_files:
+            archive.writestr(
+                source_file,
+                "cpu_mean,cpu_max,memory_util_gb\n10,15,2\n20,25,3\n",
+            )
+
+    count, details = process_sweat(archive_path, output)
+
+    with output.open(newline="", encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+    assert count == 6
+    assert details["split_groups"] == {"train": 1, "validation": 1, "test": 1}
+    assert {row["source_file"] for row in rows} == set(source_files)
+    assert {row["sequence_index"] for row in rows} == {"0", "1"}
+    assert all(row["run_id"].startswith("Infra-A/cpu-1/run-") for row in rows)
+    assert len({row["split"] for row in rows}) == 3
+
+
+def test_cicids_export_splits_by_source_file(tmp_path):
+    archive_path = tmp_path / "cicids.zip"
+    output = tmp_path / "cicids.csv"
+    source_files = ["Monday.csv", "Tuesday.csv", "Wednesday.csv"]
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        for source_file in source_files:
+            archive.writestr(
+                source_file,
+                "Timestamp,Flow Duration, Total Fwd Packets, Protocol,Label\n"
+                "12:00:00,100,2,6,BENIGN\n",
+            )
+
+    count, details = process_cicids(archive_path, output)
+
+    with output.open(newline="", encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+    assert count == 3
+    assert details["split_groups"] == {"train": 1, "validation": 1, "test": 1}
+    assert {row["source_file"] for row in rows} == set(source_files)
+    assert {row["run_id"] for row in rows} == {"Monday", "Tuesday", "Wednesday"}
+    assert {row["sequence_index"] for row in rows} == {"0"}
+    assert len({row["split"] for row in rows}) == 3
 
 
 def test_training_csv_exports_typed_telemetry(tmp_path):

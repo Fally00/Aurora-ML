@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import math
 import re
@@ -30,6 +31,10 @@ RESOURCE_COLUMNS = [
     "task",
     "label",
     "label_family",
+    "source_file",
+    "run_id",
+    "sequence_index",
+    "split",
     "infra",
     "benchmark",
     "cpu_pct",
@@ -61,6 +66,10 @@ NETWORK_COLUMNS = [
     "task",
     "label",
     "label_family",
+    "source_file",
+    "run_id",
+    "sequence_index",
+    "split",
     "flow_duration",
     "total_fwd_packets",
     "total_bwd_packets",
@@ -104,6 +113,35 @@ def append_csv_to_master(output: Path, sources: Iterable[Path]) -> int:
 def _clean_label(value: object) -> str:
     text = re.sub(r"\s+", " ", str(value).strip())
     return text
+
+
+def _assign_group_splits(groups: Iterable[str]) -> dict[str, str]:
+    ordered = sorted(
+        set(groups),
+        key=lambda group: hashlib.sha256(group.encode("utf-8")).hexdigest(),
+    )
+    if len(ordered) < 3:
+        return {group: "train" for group in ordered}
+
+    holdout_count = max(1, round(len(ordered) * 0.1))
+    train_count = len(ordered) - 2 * holdout_count
+    assignments = {}
+    for index, group in enumerate(ordered):
+        if index < train_count:
+            split = "train"
+        elif index < train_count + holdout_count:
+            split = "validation"
+        else:
+            split = "test"
+        assignments[group] = split
+    return assignments
+
+
+def _split_counts(assignments: dict[str, str]) -> dict[str, int]:
+    return {
+        split: sum(value == split for value in assignments.values())
+        for split in ("train", "validation", "test")
+    }
 
 
 def classify_network_label(label: object) -> tuple[str, str]:
@@ -161,12 +199,22 @@ def process_sweat(zip_path: Path, output: Path, limit: int | None = None) -> tup
             name for name in archive.namelist()
             if name.startswith("preprocessed_data/") and name.lower().endswith(".csv")
         ]
+        parsed_names = []
         for name in names:
             match = re.match(r"preprocessed_data/(Infra-[A-Z])/(cpu|memory|disk)-([^/]+)/[^/]+\.csv$", name)
             if not match:
                 continue
             infra, workload, benchmark = match.groups()
+            stem = Path(name).stem
+            run_match = re.search(r"_(?:run|data)_(\d+)$", stem, re.IGNORECASE)
+            run_token = run_match.group(1) if run_match else stem
             benchmark_id = f"{workload}-{benchmark}"
+            run_id = f"{infra}/{benchmark_id}/run-{run_token}"
+            parsed_names.append((name, infra, workload, benchmark_id, run_id))
+        splits = _assign_group_splits(run_id for _, _, _, _, run_id in parsed_names)
+
+        split_rows = {split: 0 for split in ("train", "validation", "test")}
+        for name, infra, workload, benchmark_id, run_id in parsed_names:
             try:
                 frame = pd.read_csv(archive.open(name), low_memory=False)
             except (pd.errors.EmptyDataError, UnicodeDecodeError, OSError):
@@ -175,13 +223,17 @@ def process_sweat(zip_path: Path, output: Path, limit: int | None = None) -> tup
             frame = frame.replace([float("inf"), float("-inf")], pd.NA)
             with output.open("a", newline="", encoding="utf-8") as handle:
                 writer = csv.DictWriter(handle, fieldnames=RESOURCE_COLUMNS)
-                for _, row in frame.iterrows():
+                for sequence_index, (_, row) in enumerate(frame.iterrows()):
                     record = {
                         "source": "sweat",
                         "source_label": benchmark_id,
                         "task": "workload_classification",
                         "label": f"workload_{workload}",
                         "label_family": workload,
+                        "source_file": name,
+                        "run_id": run_id,
+                        "sequence_index": sequence_index,
+                        "split": splits[run_id],
                         "infra": infra,
                         "benchmark": benchmark_id,
                         "cpu_pct": row.get("cpu_mean"),
@@ -200,9 +252,20 @@ def process_sweat(zip_path: Path, output: Path, limit: int | None = None) -> tup
                     }
                     writer.writerow(record)
                     rows_written += 1
+                    split_rows[splits[run_id]] += 1
                     if limit is not None and rows_written >= limit:
-                        return rows_written, {"files_seen": files_seen, "available_files": len(names)}
-    return rows_written, {"files_seen": files_seen, "available_files": len(names)}
+                        return rows_written, {
+                            "files_seen": files_seen,
+                            "available_files": len(parsed_names),
+                            "split_groups": _split_counts(splits),
+                            "split_rows": split_rows,
+                        }
+    return rows_written, {
+        "files_seen": files_seen,
+        "available_files": len(parsed_names),
+        "split_groups": _split_counts(splits),
+        "split_rows": split_rows,
+    }
 
 
 def process_cicids(zip_path: Path, output: Path, limit: int | None = None) -> tuple[int, dict]:
@@ -236,6 +299,8 @@ def process_cicids(zip_path: Path, output: Path, limit: int | None = None) -> tu
 
     with zipfile.ZipFile(zip_path) as archive:
         names = [name for name in archive.namelist() if name.lower().endswith(".csv")]
+        splits = _assign_group_splits(names)
+        split_rows = {split: 0 for split in ("train", "validation", "test")}
         for name in names:
             try:
                 frame = pd.read_csv(archive.open(name), encoding="latin1", low_memory=False)
@@ -249,7 +314,8 @@ def process_cicids(zip_path: Path, output: Path, limit: int | None = None) -> tu
             frame = frame.replace([float("inf"), float("-inf")], pd.NA)
             with output.open("a", newline="", encoding="utf-8") as handle:
                 writer = csv.DictWriter(handle, fieldnames=NETWORK_COLUMNS)
-                for _, row in frame.iterrows():
+                run_id = Path(name).stem
+                for sequence_index, (_, row) in enumerate(frame.iterrows()):
                     source_label = _clean_label(row[label_column])
                     label, family = classify_network_label(source_label)
                     record = {
@@ -259,6 +325,10 @@ def process_cicids(zip_path: Path, output: Path, limit: int | None = None) -> tu
                         "task": "network_intrusion",
                         "label": label,
                         "label_family": family,
+                        "source_file": name,
+                        "run_id": run_id,
+                        "sequence_index": sequence_index,
+                        "split": splits[name],
                     }
                     for source_name, target_name in columns.items():
                         if target_name in {"timestamp", "protocol"}:
@@ -267,9 +337,20 @@ def process_cicids(zip_path: Path, output: Path, limit: int | None = None) -> tu
                     record["protocol"] = row.get("Protocol")
                     writer.writerow(record)
                     rows_written += 1
+                    split_rows[splits[name]] += 1
                     if limit is not None and rows_written >= limit:
-                        return rows_written, {"files_seen": files_seen, "available_files": len(names)}
-    return rows_written, {"files_seen": files_seen, "available_files": len(names)}
+                        return rows_written, {
+                            "files_seen": files_seen,
+                            "available_files": len(names),
+                            "split_groups": _split_counts(splits),
+                            "split_rows": split_rows,
+                        }
+    return rows_written, {
+        "files_seen": files_seen,
+        "available_files": len(names),
+        "split_groups": _split_counts(splits),
+        "split_rows": split_rows,
+    }
 
 
 def process_aurora(db_path: Path, output: Path, limit: int | None = None) -> tuple[int, dict]:
@@ -311,7 +392,7 @@ def process_aurora(db_path: Path, output: Path, limit: int | None = None) -> tup
                 f'gpu_util_pct,gpu_mem_pct,gpu_temp_c,cpu_package_temp_c '
                 f'FROM "{table}" ORDER BY timestamp_ns ASC'
             )
-            for row in cursor:
+            for sequence_index, row in enumerate(cursor):
                 workload = _clean_label(row[1]).lower()
                 if not workload:
                     workload = "idle"
@@ -320,6 +401,9 @@ def process_aurora(db_path: Path, output: Path, limit: int | None = None) -> tup
                     "source": "aurora_local",
                     "source_label": workload,
                     "task": "workload_classification",
+                    "source_file": table,
+                    "run_id": table,
+                    "sequence_index": sequence_index,
                     "label": f"workload_{workload}" if workload in {"idle", "gaming", "compile", "browsing", "stress"} else "workload_unknown",
                     "label_family": workload,
                     "cpu_pct": row[2],
@@ -383,6 +467,15 @@ def main(argv: list[str] | None = None) -> int:
         "resource_local": str(local_output),
         "master": str(master_output),
         "master_rows": master_rows,
+        "training_inputs": {
+            "workload_classification": str(sweat_output),
+            "network_intrusion": str(cic_output),
+        },
+    }
+    manifest["split_policy"] = {
+        "sweat": "Deterministic approximately 80/10/10 group split by infrastructure, benchmark, and run_id.",
+        "cicids2017": "Deterministic approximately 80/10/10 group split by source_file.",
+        "small_group_sets": "Fewer than three groups are assigned to train only.",
     }
     manifest_path = args.output_dir / "preprocessing_manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
