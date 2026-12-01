@@ -7,6 +7,7 @@ __pycache__/
 
 # Runtime CSV outputs
 Data/datasets/*.csv
+Data/datasets/preprocessing_manifest.json
 Data/db/
 Data/scenario_runs/
 build/

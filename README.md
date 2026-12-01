@@ -168,6 +168,18 @@ Preprocess downloaded SWEAT and CICIDS 2017 archives plus Aurora telemetry:
 
 The command writes task-specific and combined CSV tables under `Data/datasets/`, plus `preprocessing_manifest.json` with source provenance and row counts. It does not train or activate models.
 
+`aurora_resource_sweat.csv` is the workload-classification input and
+`aurora_network_cicids.csv` is the separate network-intrusion input;
+`aurora_resource_local.csv` is retained for later Aurora-specific calibration.
+Each row retains its source file and sequence position. SWEAT rows also include
+a run ID and are split by infrastructure/benchmark/run; CICIDS rows are split
+by source file. Both use a deterministic, approximately 80/10/10 split; the
+manifest records group and row counts for each split.
+Do not train from the combined master CSV: its sources have different feature
+schemas and prediction tasks. The local telemetry export is not included in
+either external training input. Training and model integration are not
+implemented by this preprocessing command.
+
 Measure a running Aurora process against the budget of average CPU below 1% and peak RSS below 150 MB:
 
 ```powershell
@@ -179,7 +191,7 @@ Measure a running Aurora process against the budget of average CPU below 1% and 
 - Source checkout: SQLite telemetry and alerts are in `Data/db/aurora_metrics.db`. Daily telemetry tables are retained for seven days; alert records are kept separately in the same database.
 - Packaged app: runtime files are in `%LOCALAPPDATA%\Aurora\Data`.
 - `AURORA_MACHINE_ID` sets the Collector v2 machine identifier; the default is `laptop`.
-- Runtime output under `Data/db`, `Data/scenario_runs`, and CSV logs is local and ignored by Git.
+- Runtime output under `Data/db`, `Data/datasets`, `Data/scenario_runs`, and CSV logs is local and ignored by Git.
 
 ## Repository map
 
