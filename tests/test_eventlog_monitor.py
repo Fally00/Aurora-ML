@@ -60,3 +60,19 @@ def test_pull_subscription_emits_matching_clear_event():
     listener._subscription_loop("Security", 1102)
 
     assert emitted == [LogClearEvent(channel="Security", event_id=1102)]
+
+
+def test_start_is_idempotent_while_subscriptions_are_running():
+    class RunningThread:
+        def is_alive(self):
+            return True
+
+    listener = WindowsEventLogListener(
+        lambda event: True,
+        platform_name="nt",
+        is_admin=lambda: True,
+    )
+    listener._threads.append(RunningThread())
+
+    assert listener.start() is True
+    assert len(listener._threads) == 1

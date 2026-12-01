@@ -273,7 +273,10 @@ class FileMonitor:
                 except queue.Empty:
                     continue
                 if isinstance(first, LogClearEvent):
-                    self._process_log_clear(first)
+                    try:
+                        self._process_log_clear(first)
+                    except Exception:
+                        LOGGER.exception("Could not process Windows Event Log clear event")
                     continue
 
                 batch: list[FileChange] = [first]
@@ -287,14 +290,23 @@ class FileMonitor:
                     except queue.Empty:
                         break
                     if isinstance(next_event, LogClearEvent):
-                        self._process_batch(batch)
+                        try:
+                            self._process_batch(batch)
+                        except Exception:
+                            LOGGER.exception("Could not process a Module B file-event batch")
                         batch = []
-                        self._process_log_clear(next_event)
+                        try:
+                            self._process_log_clear(next_event)
+                        except Exception:
+                            LOGGER.exception("Could not process Windows Event Log clear event")
                         deadline = time.monotonic() + self.config.burst_window_seconds
                         continue
                     batch.append(next_event)
                 if batch:
-                    self._process_batch(batch)
+                    try:
+                        self._process_batch(batch)
+                    except Exception:
+                        LOGGER.exception("Could not process a Module B file-event batch")
         finally:
             try:
                 self.storage.flush()

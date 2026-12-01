@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import threading
+import time
 from dataclasses import dataclass
 from typing import Callable, Optional
 
@@ -52,6 +53,9 @@ class WindowsEventLogListener:
 
     def start(self) -> bool:
         """Start both subscriptions, or degrade once when unavailable."""
+        self._threads = [thread for thread in self._threads if thread.is_alive()]
+        if self._threads:
+            return True
         if self._platform_name != "nt":
             self._warn_once("Windows Event Log monitoring is available on Windows only")
             return False
@@ -127,9 +131,10 @@ class WindowsEventLogListener:
 
     def stop(self, timeout: float = 2.0) -> None:
         self._stop.set()
+        end_time = time.monotonic() + timeout
         for thread in self._threads:
-            thread.join(timeout=timeout)
-        self._threads.clear()
+            thread.join(timeout=max(0.0, end_time - time.monotonic()))
+        self._threads = [thread for thread in self._threads if thread.is_alive()]
 
 
 def _is_elevated() -> bool:

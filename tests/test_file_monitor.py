@@ -176,3 +176,34 @@ def test_log_clear_is_critical(tmp_path):
     assert alert.severity == "critical"
     assert alert.signals == {"channel": "Security", "event_id": 1102}
     assert options["dedupe_key"] == "event-log-clear:Security:1102"
+
+
+def test_worker_continues_after_event_storage_error(tmp_path, caplog):
+    class FlakyStorage(MemoryStorage):
+        def __init__(self):
+            super().__init__()
+            self.failed = False
+
+        def record_alert(self, alert, **kwargs):
+            if not self.failed:
+                self.failed = True
+                raise RuntimeError("temporary storage failure")
+            return super().record_alert(alert, **kwargs)
+
+        def flush(self):
+            pass
+
+        def close(self):
+            pass
+
+    storage = FlakyStorage()
+    monitor = FileMonitor(_config(tmp_path), storage=storage, observer_factory=None)
+    monitor.enqueue(LogClearEvent(channel="Security", event_id=1102))
+    monitor.enqueue(LogClearEvent(channel="System", event_id=104))
+    monitor._stop.set()
+
+    monitor._worker_loop()
+
+    assert len(storage.alerts) == 1
+    assert storage.alerts[0][0].signals["channel"] == "System"
+    assert "Could not process Windows Event Log clear event" in caplog.text

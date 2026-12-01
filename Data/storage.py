@@ -67,6 +67,7 @@ class MetricsDB:
     def __init__(self, db_path: str = DB_PATH):
         self.db_path = db_path
         self._local = threading.local()
+        self._table_lock = threading.Lock()
         self._current_day: Optional[str] = None
         self._ensure_db_dir()
         self._init_db()
@@ -106,13 +107,13 @@ class MetricsDB:
     def _get_today_table(self) -> str:
         """Get today's daily table name, creating it if needed."""
         today = date.today().isoformat()
-        if self._current_day != today:
-            self._current_day = today
-            table = daily_table_name(today)
-            conn = self._get_conn()
-            # A new table is created at day rollover, keeping each table bounded.
-            conn.execute(f"""
-                CREATE TABLE IF NOT EXISTS {table} (
+        table = daily_table_name(today)
+        with self._table_lock:
+            if self._current_day != today:
+                conn = self._get_conn()
+                # A new table is created at day rollover, keeping each table bounded.
+                conn.execute(f"""
+                    CREATE TABLE IF NOT EXISTS {table} (
                     timestamp TEXT NOT NULL,
                     timestamp_ns INTEGER NOT NULL,
                     machine_id TEXT NOT NULL,
@@ -164,13 +165,14 @@ class MetricsDB:
                     bw_spike REAL NOT NULL,
 
                     PRIMARY KEY (timestamp_ns, machine_id)
-                );
-            """)
-            conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_timestamp ON {table}(timestamp);")
-            conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_machine ON {table}(machine_id);")
-            conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_workload ON {table}(workload_tag);")
-            conn.commit()
-        return daily_table_name(today)
+                    );
+                """)
+                conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_timestamp ON {table}(timestamp);")
+                conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_machine ON {table}(machine_id);")
+                conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_workload ON {table}(workload_tag);")
+                conn.commit()
+                self._current_day = today
+        return table
 
     def insert(self, snapshot: SystemSnapshotV2) -> None:
         """Insert a snapshot into today's daily table."""
@@ -261,53 +263,58 @@ class MetricsDB:
         """Persist an alert, grouping matching repeats during its cooldown."""
         conn = self._get_conn()
         now = time.time()
-        if dedupe_key and cooldown_seconds > 0:
-            previous = conn.execute(
-                """SELECT id, timestamp, module, severity, title, signals_json, grouped_count
-                   FROM alerts
-                   WHERE dedupe_key = ? AND dismissed = 0 AND last_seen_epoch >= ?
-                   ORDER BY last_seen_epoch DESC LIMIT 1""",
-                (dedupe_key, now - cooldown_seconds),
-            ).fetchone()
-            if previous:
-                signals = json.loads(previous["signals_json"])
-                signals["latest_repeat"] = alert.signals
-                grouped_count = previous["grouped_count"] + alert.grouped_count
-                conn.execute(
-                    """UPDATE alerts SET signals_json = ?, grouped_count = ?, last_seen_epoch = ?
-                       WHERE id = ?""",
-                    (json.dumps(signals, ensure_ascii=False), grouped_count, now, previous["id"]),
-                )
-                conn.commit()
-                return Alert(
-                    id=previous["id"],
-                    timestamp=previous["timestamp"],
-                    module=previous["module"],
-                    severity=previous["severity"],
-                    title=previous["title"],
-                    signals=signals,
-                    grouped_count=grouped_count,
-                )
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if dedupe_key and cooldown_seconds > 0:
+                previous = conn.execute(
+                    """SELECT id, timestamp, module, severity, title, signals_json, grouped_count
+                       FROM alerts
+                       WHERE dedupe_key = ? AND dismissed = 0 AND last_seen_epoch >= ?
+                       ORDER BY last_seen_epoch DESC LIMIT 1""",
+                    (dedupe_key, now - cooldown_seconds),
+                ).fetchone()
+                if previous:
+                    signals = json.loads(previous["signals_json"])
+                    signals["latest_repeat"] = alert.signals
+                    grouped_count = previous["grouped_count"] + alert.grouped_count
+                    conn.execute(
+                        """UPDATE alerts SET signals_json = ?, grouped_count = ?, last_seen_epoch = ?
+                           WHERE id = ?""",
+                        (json.dumps(signals, ensure_ascii=False), grouped_count, now, previous["id"]),
+                    )
+                    conn.commit()
+                    return Alert(
+                        id=previous["id"],
+                        timestamp=previous["timestamp"],
+                        module=previous["module"],
+                        severity=previous["severity"],
+                        title=previous["title"],
+                        signals=signals,
+                        grouped_count=grouped_count,
+                    )
 
-        conn.execute(
-            """INSERT INTO alerts
-               (id, timestamp, module, severity, title, signals_json, grouped_count,
-                dismissed, marked_normal, dedupe_key, last_seen_epoch)
-               VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)""",
-            (
-                alert.id,
-                alert.timestamp,
-                alert.module,
-                alert.severity,
-                alert.title,
-                json.dumps(alert.signals, ensure_ascii=False),
-                alert.grouped_count,
-                dedupe_key,
-                now,
-            ),
-        )
-        conn.commit()
-        return alert
+            conn.execute(
+                """INSERT INTO alerts
+                   (id, timestamp, module, severity, title, signals_json, grouped_count,
+                    dismissed, marked_normal, dedupe_key, last_seen_epoch)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)""",
+                (
+                    alert.id,
+                    alert.timestamp,
+                    alert.module,
+                    alert.severity,
+                    alert.title,
+                    json.dumps(alert.signals, ensure_ascii=False),
+                    alert.grouped_count,
+                    dedupe_key,
+                    now,
+                ),
+            )
+            conn.commit()
+            return alert
+        except Exception:
+            conn.rollback()
+            raise
 
     def get_alerts(self, limit: int = 500, *, include_dismissed: bool = True) -> list[Alert]:
         """Read recent alerts in reverse chronological order."""
@@ -394,7 +401,7 @@ class MetricsDB:
         return dropped
 
     def close(self) -> None:
-        """Close all connections."""
+        """Close this thread's connection."""
         if hasattr(self._local, "conn") and self._local.conn:
             self._local.conn.close()
             self._local.conn = None
