@@ -1,0 +1,6 @@
+# Offline dataset preprocessing and model evaluation dependencies.
+# Production inference uses pure NumPy (in requirements.txt) and never requires
+# pandas or scikit-learn at runtime.
+-r requirements.txt
+pandas==2.2.2
+scikit-learn==1.5.1

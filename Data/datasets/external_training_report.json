@@ -1,0 +1,115 @@
+{
+  "created_at": "2026-12-20T18:59:32+00:00",
+  "models": {
+    "sweat_resource_classifier": {
+      "name": "sweat_resource_classifier",
+      "version": "v20261220T185939Z",
+      "model_type": "softmax_workload",
+      "source_csv": "aurora_resource_sweat.csv",
+      "feature_schema_version": "external_sweat_resource_classifier_v1",
+      "feature_schema_hash": "0fb899f9427db89ee83888f1cc3a3527d44c89b61818d8b7b55f0fc8118dc22a",
+      "created_at": "2026-12-20T18:59:39+00:00",
+      "files_sha256": {
+        "model.json": "dae08c9998545535a259da1ef70ffc6a772bb22d7577eb2d564cb4523c5d460f",
+        "weights.npz": "34af367a21291dd56a68c648c93ca843968199eaf14349f4b41ff345f7558796"
+      },
+      "metrics": {
+        "train_samples": 40000,
+        "validation": {
+          "accuracy": 0.5845,
+          "macro_f1": 0.5655,
+          "samples": 40000,
+          "per_class": {
+            "cpu": {
+              "precision": 0.7271,
+              "recall": 0.6011,
+              "f1": 0.6581
+            },
+            "disk": {
+              "precision": 0.6727,
+              "recall": 0.5912,
+              "f1": 0.6293
+            },
+            "memory": {
+              "precision": 0.3316,
+              "recall": 0.5334,
+              "f1": 0.4089
+            }
+          }
+        },
+        "test": {
+          "accuracy": 0.6139,
+          "macro_f1": 0.6126,
+          "samples": 40000,
+          "per_class": {
+            "cpu": {
+              "precision": 0.748,
+              "recall": 0.5438,
+              "f1": 0.6298
+            },
+            "disk": {
+              "precision": 0.7375,
+              "recall": 0.6586,
+              "f1": 0.6958
+            },
+            "memory": {
+              "precision": 0.4004,
+              "recall": 0.7103,
+              "f1": 0.5121
+            }
+          }
+        }
+      }
+    },
+    "cicids_network_intrusion": {
+      "name": "cicids_network_intrusion",
+      "version": "v20261220T185949Z",
+      "model_type": "softmax_workload",
+      "source_csv": "aurora_network_cicids.csv",
+      "feature_schema_version": "external_cicids_network_intrusion_v1",
+      "feature_schema_hash": "56763ddc48e518ebe270c264ddb09daf1097df0ff8b1b2bf974e55d84126d4e7",
+      "created_at": "2026-12-20T18:59:49+00:00",
+      "files_sha256": {
+        "model.json": "8d0efeb5231c36b4d36288b1bfccfa809a2127a8f7b79e65f26f9df237f1272e",
+        "weights.npz": "29cdba8320a8567bb66458aca8b639aca2914c63b8cfe328520bb417b40476eb"
+      },
+      "metrics": {
+        "train_samples": 40000,
+        "validation": {
+          "accuracy": 0.893,
+          "macro_f1": 0.8855,
+          "samples": 20000,
+          "per_class": {
+            "attack": {
+              "precision": 0.8437,
+              "recall": 0.9989,
+              "f1": 0.9147
+            },
+            "benign": {
+              "precision": 0.998,
+              "recall": 0.7497,
+              "f1": 0.8562
+            }
+          }
+        },
+        "test": {
+          "accuracy": 0.5675,
+          "macro_f1": 0.3621,
+          "samples": 20000,
+          "per_class": {
+            "attack": {
+              "precision": 0.0,
+              "recall": 0.0,
+              "f1": 0.0
+            },
+            "benign": {
+              "precision": 0.9996,
+              "recall": 0.5677,
+              "f1": 0.7241
+            }
+          }
+        }
+      }
+    }
+  }
+}

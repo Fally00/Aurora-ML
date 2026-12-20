@@ -13,14 +13,21 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from Core.alerts import Alert
+from Core.alerts import Alert, Severity
 from Data.storage import MetricsDB, get_db
-from Data.eventlog_monitor import LogClearEvent, WindowsEventLogListener
+from Data.eventlog_monitor import (
+    EXTENDED_SECURITY_SUBSCRIPTIONS,
+    LogClearEvent,
+    SecurityEventRecord,
+    WindowsEventLogListener,
+)
+from aurora.health import ComponentHealth, HealthTracker, get_health_registry
 from config import DATA_DIR
 
 try:
     from watchdog.events import FileSystemEventHandler
-    from watchdog.observers import Observer
+    from watchdog.observers import Observer as _WatchdogObserver
+    Observer: Any = _WatchdogObserver
 except ImportError:  # Allows config/rule tests to run before optional deps are installed.
     Observer = None
 
@@ -181,12 +188,18 @@ class FileMonitor:
         storage: Optional[MetricsDB] = None,
         observer_factory: Any = None,
         event_log_listener: Any = None,
+        on_alert: Optional[Callable[[Alert], None]] = None,
+        on_security_event: Optional[Callable[[SecurityEventRecord], None]] = None,
+        enable_extended_event_logs: bool = False,
     ):
         self.config = config or MonitorConfig.from_file()
         self.storage = storage or get_db()
         self._observer_factory = observer_factory if observer_factory is not None else Observer
         self._event_log_listener = event_log_listener
-        self._events: queue.Queue[FileChange | LogClearEvent] = queue.Queue(
+        self._on_alert = on_alert
+        self._on_security_event = on_security_event
+        self._enable_extended_event_logs = enable_extended_event_logs
+        self._events: queue.Queue[FileChange | LogClearEvent | SecurityEventRecord] = queue.Queue(
             maxsize=self.config.event_queue_size
         )
         self._stop = threading.Event()
@@ -195,10 +208,36 @@ class FileMonitor:
         self._dropped_events = 0
         self._warned_queue_full = False
         self._critical_baselines: dict[str, Optional[str]] = {}
+        self._scheduled_root_count = 0
+        self._health = HealthTracker("file_monitor")
+        get_health_registry().register(self._health)
 
     @property
     def dropped_events(self) -> int:
         return self._dropped_events
+
+    @property
+    def queue_depth(self) -> int:
+        return self._events.qsize()
+
+    @property
+    def is_active(self) -> bool:
+        """Return True only when the worker thread is alive."""
+        worker = self._worker
+        return worker is not None and worker.is_alive()
+
+    @property
+    def health(self) -> ComponentHealth:
+        snap = self._health.snapshot()
+        snap.details["queue_depth"] = self.queue_depth
+        snap.details["dropped_events"] = self._dropped_events
+        snap.details["watched_roots"] = self.watched_root_count
+        snap.details["event_log_active"] = self.event_log_active
+        if snap.running and not self.is_active and not snap.stopped:
+            snap.state = "failed"
+            snap.running = False
+            snap.details["worker_dead"] = True
+        return snap
 
     @property
     def watched_root_count(self) -> int:
@@ -209,9 +248,9 @@ class FileMonitor:
     def event_log_active(self) -> bool:
         """Whether Windows Event Log subscriptions are running (needs admin)."""
         listener = self._event_log_listener
-        return listener is not None and bool(getattr(listener, "_threads", None))
+        return listener is not None and bool(getattr(listener, "is_active", False))
 
-    def enqueue(self, event: FileChange | LogClearEvent) -> bool:
+    def enqueue(self, event: FileChange | LogClearEvent | SecurityEventRecord) -> bool:
         """Queue an event without blocking the OS callback thread."""
         try:
             self._events.put_nowait(event)
@@ -221,6 +260,11 @@ class FileMonitor:
             if not self._warned_queue_full:
                 LOGGER.warning("Module B event queue is full; some file events are being dropped")
                 self._warned_queue_full = True
+            self._health.record_degraded(
+                "Event queue full; dropping file events",
+                recoverable=True,
+                dropped_events=self._dropped_events,
+            )
             return False
 
     def start(self, *, watch_files: bool = True, watch_event_logs: bool = True) -> None:
@@ -228,6 +272,7 @@ class FileMonitor:
         if self._worker and self._worker.is_alive():
             return
         self._stop.clear()
+        self._health.mark_starting()
         self._worker = threading.Thread(target=self._worker_loop, name="aurora-file-monitor", daemon=True)
         self._worker.start()
 
@@ -235,6 +280,7 @@ class FileMonitor:
             self.initialize_critical_baselines()
             if self._observer_factory is None:
                 LOGGER.error("watchdog is not installed; Module B file monitoring is disabled")
+                self._health.record_degraded("watchdog not installed", recoverable=False)
             else:
                 self._observer = self._observer_factory()
                 handler = _WatchHandler(self.enqueue)
@@ -245,11 +291,17 @@ class FileMonitor:
                     scheduled.add(root)
                     self._observer.schedule(handler, root, recursive=True)
                 self._observer.start()
+                self._scheduled_root_count = len(scheduled)
                 LOGGER.info("Module B watching %d filesystem roots", len(scheduled))
+                self._health.record_success(scheduled_roots=len(scheduled))
 
         if watch_event_logs:
             if self._event_log_listener is None:
-                self._event_log_listener = WindowsEventLogListener(self.enqueue)
+                extras = EXTENDED_SECURITY_SUBSCRIPTIONS if self._enable_extended_event_logs else ()
+                self._event_log_listener = WindowsEventLogListener(
+                    self.enqueue,
+                    extra_subscriptions=extras,
+                )
             self._event_log_listener.start()
 
     def stop(self, timeout: float = 5.0) -> None:
@@ -264,6 +316,33 @@ class FileMonitor:
         if self._worker is not None:
             self._worker.join(timeout=timeout)
             self._worker = None
+        self._health.mark_stopped()
+
+    def _handle_eventlog_item(self, item: LogClearEvent | SecurityEventRecord) -> None:
+        try:
+            if isinstance(item, LogClearEvent):
+                self._process_log_clear(item)
+            else:
+                self._process_security_event(item)
+            self._health.record_success()
+        except Exception as exc:
+            msg = (
+                "Could not process Windows Event Log clear event"
+                if isinstance(item, LogClearEvent)
+                else f"Could not process Windows security event {item.event_id}"
+            )
+            LOGGER.exception(msg)
+            self._health.record_error(exc, recoverable=True)
+
+    def _flush_file_batch(self, batch: list[FileChange]) -> None:
+        if not batch:
+            return
+        try:
+            self._process_batch(batch)
+            self._health.record_success()
+        except Exception as exc:
+            LOGGER.exception("Could not process a Module B file-event batch")
+            self._health.record_error(exc, recoverable=True)
 
     def _worker_loop(self) -> None:
         try:
@@ -272,11 +351,8 @@ class FileMonitor:
                     first = self._events.get(timeout=0.1)
                 except queue.Empty:
                     continue
-                if isinstance(first, LogClearEvent):
-                    try:
-                        self._process_log_clear(first)
-                    except Exception:
-                        LOGGER.exception("Could not process Windows Event Log clear event")
+                if isinstance(first, (LogClearEvent, SecurityEventRecord)):
+                    self._handle_eventlog_item(first)
                     continue
 
                 batch: list[FileChange] = [first]
@@ -289,30 +365,60 @@ class FileMonitor:
                         next_event = self._events.get(timeout=remaining)
                     except queue.Empty:
                         break
-                    if isinstance(next_event, LogClearEvent):
-                        try:
-                            self._process_batch(batch)
-                        except Exception:
-                            LOGGER.exception("Could not process a Module B file-event batch")
+                    if isinstance(next_event, (LogClearEvent, SecurityEventRecord)):
+                        self._flush_file_batch(batch)
                         batch = []
-                        try:
-                            self._process_log_clear(next_event)
-                        except Exception:
-                            LOGGER.exception("Could not process Windows Event Log clear event")
+                        self._handle_eventlog_item(next_event)
                         deadline = time.monotonic() + self.config.burst_window_seconds
                         continue
                     batch.append(next_event)
-                if batch:
-                    try:
-                        self._process_batch(batch)
-                    except Exception:
-                        LOGGER.exception("Could not process a Module B file-event batch")
+                self._flush_file_batch(batch)
         finally:
             try:
                 self.storage.flush()
                 self.storage.close()
-            except Exception:
+            except Exception as exc:
                 LOGGER.exception("Could not flush Module B worker storage")
+                self._health.record_error(exc, recoverable=False)
+
+    def _emit_alert(
+        self,
+        alert: Alert,
+        *,
+        dedupe_key: Optional[str] = None,
+        cooldown_seconds: float = 0.0,
+    ) -> Alert:
+        persisted = self.storage.record_alert(
+            alert,
+            dedupe_key=dedupe_key,
+            cooldown_seconds=cooldown_seconds,
+        )
+        if self._on_alert is not None:
+            try:
+                self._on_alert(persisted)
+            except Exception as exc:
+                LOGGER.warning("Alert observer callback failed: %s", exc)
+        return persisted
+
+    def _process_security_event(self, event: SecurityEventRecord) -> None:
+        severity: Severity = "critical" if event.category == "defense_evasion" else "warning"
+        self._emit_alert(
+            Alert(
+                module="module_b",
+                severity=severity,
+                title=event.summary,
+                signals={
+                    "channel": event.channel,
+                    "event_id": event.event_id,
+                    "category": event.category,
+                    "xml_excerpt": event.xml_excerpt,
+                },
+            ),
+            dedupe_key=f"event-log-sec:{event.channel}:{event.event_id}",
+            cooldown_seconds=self.config.cooldown_seconds,
+        )
+        if self._on_security_event is not None:
+            self._on_security_event(event)
 
     def process_batch(self, events: list[FileChange]) -> None:
         """Public synchronous entry point for deterministic tests and replay."""
@@ -333,7 +439,7 @@ class FileMonitor:
                 )
 
     def _process_log_clear(self, event: LogClearEvent) -> None:
-        self.storage.record_alert(
+        self._emit_alert(
             Alert(
                 module="module_b",
                 severity="critical",
@@ -391,7 +497,7 @@ class FileMonitor:
         )
 
         if is_burst:
-            self.storage.record_alert(
+            self._emit_alert(
                 Alert(
                     module="module_b",
                     severity="info",
@@ -424,7 +530,7 @@ class FileMonitor:
             }
             details.update(observation)
             key_kind = "modified" if kind in {"modified", "deleted", "moved"} else kind
-            self.storage.record_alert(
+            self._emit_alert(
                 Alert(
                     module="module_b",
                     severity=severity,
@@ -436,7 +542,7 @@ class FileMonitor:
             )
 
 
-def classify_file_event(kind: str, executable: bool, protected: bool) -> str:
+def classify_file_event(kind: str, executable: bool, protected: bool) -> Severity:
     """Map passive file signals to info/warning; file changes never trigger action."""
     if protected or executable or kind in {"modified", "deleted", "moved"}:
         return "warning"

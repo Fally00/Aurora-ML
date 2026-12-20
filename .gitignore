@@ -28,8 +28,25 @@ venv/
 .DS_Store
 Thumbs.db
 
-# Runtime state / coverage
+# Runtime state / coverage / tool caches
 .coverage
+coverage.xml
+htmlcov/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Model binaries are never committed: legacy pickles are kept locally only and
+# new models live in the runtime model registry (see Models/PROVENANCE.md).
+Models/legacy/
+Models/**/*.pkl
+Models/**/*.joblib
+Data/models/
+Data/quarantine/
+Data/training/
+Data/benchmarks/
+Data/autonomy_mode.json
+Data/autonomy_disabled
 Data/workload_tag.txt
 
 # Logs

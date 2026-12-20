@@ -1,0 +1,64 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aurora-ml"
+version = "2.0.0"
+description = "Local, workload-aware, ML-driven Windows endpoint defense platform"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy==1.26.4",
+    "psutil==6.1.0",
+    "watchdog==5.0.3",
+    "rich==15.0.0",
+    "textual==8.2.8",
+    "nvidia-ml-py==12.570.172",
+    "WMI==1.5.1; platform_system == 'Windows'",
+    "pywin32==312; platform_system == 'Windows'",
+]
+
+[project.scripts]
+aurora = "aurora_cli:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.coverage.run]
+source = ["aurora", "Core", "Data", "aurora_cli", "aurora_ui", "config"]
+omit = ["Data/verify_nvml.py"]
+
+[tool.coverage.report]
+show_missing = true
+skip_empty = true
+
+[tool.ruff]
+target-version = "py312"
+line-length = 110
+exclude = ["Models", "build", "dist", ".venv"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "S"]
+ignore = [
+    "E501",   # line length handled conservatively
+    "S101",   # assert used in tests
+    "S110",   # explicit try/except where documented
+    "S603",   # subprocess calls validated explicitly
+    "S607",   # system executables (netsh) called intentionally with fixed args
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S", "B"]
+"Data/verify_nvml.py" = ["E", "F", "B", "S"]
+
+[tool.mypy]
+python_version = "3.12"
+explicit_package_bases = true
+warn_return_any = false
+warn_unused_ignores = true
+ignore_missing_imports = true
+check_untyped_defs = true
+files = ["aurora", "Core", "Data", "aurora_cli.py", "aurora_ui.py", "config.py"]
+exclude = ["Data/verify_nvml.py"]

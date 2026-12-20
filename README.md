@@ -1,31 +1,81 @@
-# Aurora
+# Aurora-ML
 
-Aurora is a passive system telemetry and file/Event Log watcher in the SIT-Py repository. Its Textual terminal app displays live system measurements and alerts; telemetry and observations are stored in SQLite. It does not execute, modify, quarantine, or delete watched files, and it does not automatically remediate anything.
+Aurora is a **local-first, workload-aware, ML-driven Windows endpoint defense platform**. It combines 1 Hz hardware and process telemetry, OS filesystem and Windows Event Log monitoring, workload-contextual behavioral profiling, pure-NumPy local machine learning, multi-source incident correlation, and strictly guarded, reversible response modes (`OBSERVE`, `ASSIST`, `AUTO`).
 
+> **Default posture is safe:** Aurora starts in **`OBSERVE`** mode and never modifies the host unless an operator explicitly enables `ASSIST` (explicit approval per action) or `AUTO` (strict multi-source high-confidence reversible containment).
 
-## Project status
+---
 
-| Phase | Status |
-|---|---|
-| 1. Repository cleanup | Legacy SIT-Py ML code removed. |
-| 2. Collector v2 and SQLite telemetry | Implemented with mocked tests. Real 10-minute sensor acceptance on target hardware is pending. |
-| 3. Module B file and Event Log monitor | Implemented with rule, storage, and mocked Event Log tests. |
-| 4. CLI and packaging | Textual dashboard, plain CLI mode, and one-file PyInstaller build. |
-| 5. Tests and evaluation tools | Automated tests cover the Textual pilot, CLI lifecycle, collector, monitor, storage, and evaluation scripts. Live sensor acceptance and overhead measurements are still pending. |
+## Validation Status Matrix
 
-Aurora does not include an ML detector yet.
+Aurora distinguishes clearly between what is implemented, mocked, host-validated, and still pending:
 
-## Requirements
+| Capability | Implemented | Unit / Integration / Safety Tests | Validated on Windows Host | Validated Under Multi-Workload Soak / Hardware |
+|---|---|---|---|---|
+| Storage WAL, thread ownership, SQL validation | Yes | Yes (112 baseline + stabilization tests) | Yes | Partial (short live runs; 7-day rollover tested via mocks) |
+| Collector v2 + NVML GPU telemetry | Yes | Yes | Yes (live RTX NVML verified: util, temp, VRAM) | Pending 10-min multi-workload hardware soak |
+| LibreHardwareMonitor CPU package temp | Yes | Yes (mocked WMI) | Degrades cleanly when LHM is not running | Pending host run with LHM WMI active |
+| Process & network lifecycle trackers | Yes | Yes | Process tracker live; network table requires host (non-sandbox) | Pending elevated multi-workload soak |
+| Module B watchdog file monitor | Yes | Yes | Yes (real Windows scenario runner) | Pending sustained high-churn workload soak |
+| Windows Event Log subscriptions (1102, 104, 7045, 4697, 4698, 4720, 4732, 5001) | Yes | Yes (mocked Win32 APIs) | Degrades cleanly without elevation | Pending elevated Windows Event Log soak |
+| Workload classification + per-workload baselines + anti-poisoning | Yes | Yes | Yes (live benchmark ticks) | Pending 5-workload labeled hardware recordings |
+| Local pure-NumPy Isolation Forest + Softmax + SHA-256 Registry + Rollback | Yes | Yes (tamper/pickle rejection, purged splits) | Yes (0.26 ms mean inference; local + SWEAT/CICIDS models trained & verified) | Pending evaluation on multi-day 5-workload host recordings |
+| Multi-source incident correlation & explainability | Yes | Yes | Yes (SQLite persistence + UI inspection) | Pending adversarial red-team test VM validation |
+| Autonomous response (`OBSERVE` / `ASSIST` / `AUTO`), allowlists, undo, SHA-256 audit log | Yes | Yes (policy, quarantine restore, mock netsh/process) | Quarantine vault live; `netsh` & process suspend tested via mocks/injectors | Pending elevated live firewall & isolated VM adversarial testing |
+| Textual operational dashboard, CLI (`python -m aurora`), & one-file `Aurora.exe` | Yes | Yes (`App.run_test()` pilot + 80% CLI coverage) | Yes (`dist\Aurora.exe` 30.63 MB built & smoke-tested on Windows 11) | Pending CI release signing/distribution |
 
-- Windows 10 or 11, 64-bit, for filesystem notifications and the packaged executable.
-- Python 3.12 64-bit is recommended.
-- Install the runtime packages from `requirements.txt`.
-- NVIDIA GPU measurements require an installed NVIDIA driver. Run `python -m Data.verify_nvml` to inspect NVML access. CPU package temperature and clocks are optional and require LibreHardwareMonitor running with its WMI interface enabled.
-- Administrator rights are only needed for Windows Event Log clear subscriptions (Security event 1102 and System event 104). File watching and telemetry continue without elevation; one warning is logged when Event Log access is unavailable.
+---
 
-## Install
+## Architecture Overview
 
-From the repository root in PowerShell:
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for component ownership rules, thread/storage lifecycle guarantees, and data-flow diagrams.
+
+```text
+aurora/
+  __main__.py          python -m aurora entry point
+  health.py            Thread-safe component health & staleness registry
+  engine.py            Bounded-queue DefenseEngine orchestrator
+  incidents.py         Entity-graph correlator, noisy-OR scoring, SQLite incident store, explanations
+  telemetry/
+    process_tracker.py Process lifecycle, PPID ancestry, LRU SHA-256 exe hash cache
+    network_tracker.py Active inet sockets, durations, external endpoint ownership
+  workload/
+    classifier.py      6-class workload classifier (idle/browsing/compile/gaming/stress/unknown) + hysteresis
+    profiles.py        Per-workload decayed EWMA + MAD baselines with anti-poisoning guard
+  ml/
+    features.py        Versioned 16-feature schema (v1) with SHA-256 schema fingerprint
+    models.py          Pure-NumPy IsolationForest & SoftmaxWorkloadModel (zero pickle)
+    registry.py        Versioned JSON+NPZ registry, SHA-256 verification, rollback
+    training.py        Chronological purged train/val/test pipeline (leakage-free)
+  detect/
+    signals.py         Traceable DetectionSignal contract
+    process_analyzer.py Ancestry, unusual paths, risky command lines, workload-relative CPU abuse
+    network_analyzer.py LOLBin egress, high-risk ports, fan-out, periodic beaconing
+    temporal.py        Sustained anomaly window, CUSUM change-point, repetition, multi-stage sequences
+    ml_detector.py     Local verified model inference + workload baseline fusion
+  response/
+    policy.py          OBSERVE/ASSIST/AUTO gates, immutable Windows process/path/IP allowlists
+    actions.py         Reversible process suspend/resume, hash-verified quarantine vault, TTL IP blocks
+    audit.py           Append-only SHA-256 hash-chained audit trail (response_audit.jsonl)
+    engine.py          Approval workflow, one-command undo, TTL expiry, emergency panic switch
+Core/                  SystemSnapshotV2 and Alert schemas
+Data/                  Collector v2, WAL MetricsDB, Module B FileMonitor, EventLog listener, watcher_config.json
+scripts/               Scenario runner, alert metrics, overhead sampler, defender benchmark, dataset export/preprocess
+aurora_cli.py          CLI entry point (run, status, alerts, incidents, train, models, actions, mode, panic, approve, undo, audit, health)
+aurora_ui.py           Textual live operational dashboard
+Models/PROVENANCE.md   Audit record of removed legacy SIT-Py .pkl files & current artifact contract
+```
+
+---
+
+## Requirements & Installation
+
+- **OS:** Windows 10 or 11 (64-bit) for native filesystem, NVML, WMI, Event Log, and firewall capabilities. Portable unit tests also run on Linux CI.
+- **Python:** 3.12 (64-bit).
+- **Dependencies are separated by purpose:**
+  - `requirements.txt` — pinned production runtime dependencies (pure NumPy inference; **no pandas or scikit-learn required at runtime**).
+  - `requirements-train.txt` — optional offline dataset preprocessing/comparison dependencies (`pandas`, `scikit-learn`).
+  - `requirements-dev.txt` — development, testing, linting, typing, and PyInstaller packaging (`pytest`, `pytest-cov`, `ruff`, `mypy`, `pyinstaller`).
 
 ```powershell
 py -3.12 -m venv .venv
@@ -33,175 +83,157 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-If the Python launcher command differs on your machine, create the virtual environment with your Python 3.12 executable and use `.venv\Scripts\python.exe` for the remaining commands.
-
-## Run Aurora
-
-Start telemetry collection, Module B monitoring, and the live Textual
-terminal dashboard with:
-
-```powershell
-.\.venv\Scripts\python.exe aurora_cli.py
-```
-
-The default `run` command shows a live dashboard with CPU, GPU, memory, disk,
-network, top processes, an alerts table, and a console command pane. Widgets
-refresh once per second from SQLite.
-The collector and Module B watcher run in the background; Module B startup
-failure does not stop telemetry.
-
-Available commands:
-
-```powershell
-.\.venv\Scripts\python.exe aurora_cli.py            # dashboard (default)
-.\.venv\Scripts\python.exe aurora_cli.py run --tag gaming
-.\.venv\Scripts\python.exe aurora_cli.py run --plain # headless, one alert per line
-.\.venv\Scripts\python.exe aurora_cli.py alerts --limit 20
-.\.venv\Scripts\python.exe aurora_cli.py status
-```
-
-Dashboard keys and commands:
-
-| Key | Action |
-|-----|--------|
-| q | Quit and shut down cleanly |
-| Tab | Cycle focus between panels |
-| ↑ / ↓ | Move/scroll the focused table |
-| n | Mark the selected alert normal |
-| d | Dismiss the selected alert |
-| p | Pause or resume dashboard refresh |
-| : or / | Focus the command bar |
-| Esc | Leave the command bar |
-
-Commands are entered after `:` or `/`:
-`status`, `alerts [n]`, `tag <idle|gaming|compile|browsing|stress>`,
-`filter <info|warn|crit|all>`, `normal [id]`, `dismiss [id]`, `pause`,
-`resume`, `clear`, `help`, and `quit`. Output appears in the dashboard
-console pane.
-
-Dashboard logging:
-
-In dashboard mode, collector output and logs are **not** written to the
-console. They are routed to a rotating log file at `Data/db/aurora.log`
-(source checkout) or `%LOCALAPPDATA%\Aurora\Data\aurora.log` (packaged app);
-the latest WARNING+ messages appear in a strip.
-
-Supported tags are `idle`, `gaming`, `compile`, `browsing`, and `stress`.
-`--tag` selects and saves a workload tag in the runtime data directory.
-`--plain` selects the headless alert stream; add `--quiet` to suppress
-collector sample output. `alerts` prints
-recent records from SQLite as severity, timestamp, and title; `status`
-prints a labeled system report and database counts, with `N/A` for
-unavailable sensors.
-
-For standalone collection or monitoring, run `python -m Data.collector_v2`
-or `python -m Data.file_monitor`. Do not run these alongside the CLI `run`
-command unless duplicate collection or watcher instances are intended.
-
-To change the tag during a source checkout run, write one supported value to
-`Data/workload_tag.txt`. In the packaged app, the runtime data directory is
-`%LOCALAPPDATA%\Aurora\Data`.
-
-## File monitoring and alerts
-
-The watcher uses OS filesystem change notifications through watchdog; it does not poll directory contents. Default roots cover Desktop, Documents, Downloads, Music, Pictures, Videos, OneDrive, startup folders, and the temporary folder. The JSON config is [Data/watcher_config.json](Data/watcher_config.json).
-
-By default, cache folders, temporary non-executables, build outputs, `.git` internals, the Aurora checkout and data directory, `.venv`, `site-packages`, `__pycache__`, `Aurora.exe`, and common game-library folders are excluded. Other executables in temporary folders are still observed. Executables and configured critical files are SHA-256 hashed. File edits, executable changes, and startup-path changes are warnings; high-volume ordinary file creation is grouped into an informational event. Event Log clear detections are critical. Event Log subscriptions watch future clear events only; they do not scan historical events.
-
-The shared SQLite `alerts` table stores alert ID, timestamp, module, severity, title, signals JSON, grouped count, dismissed state, and marked-normal feedback. Alerts are retained in SQLite and appear in the live dashboard or are printed by `run --plain`. The packaged app embeds the default watcher config; edit `Data/watcher_config.json` before rebuilding to customize packaged defaults.
-
-## Build the Windows executable
-
-Build on Windows from the repository root. The build script uses `.venv` when
-present and otherwise uses the first `python` on `PATH`:
-
-```powershell
-.\build_aurora.ps1
-```
-
-The one-file console executable is written to `dist\Aurora.exe`. The PyInstaller recipe is [Aurora.spec](Aurora.spec); it collects Textual's hidden imports. Build and runtime data are ignored by Git. The packaged database and workload tag are stored under `%LOCALAPPDATA%\Aurora\Data`, outside PyInstaller's temporary extraction directory. Run elevated only if you need Security/System Event Log clear subscriptions. It does not request elevation or change system settings.
-
-## Tests and evaluation
-
-Install development dependencies and run the unit suite:
+For development and tests:
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
-.\.venv\Scripts\python.exe -m pytest tests -q
 ```
 
-The tests cover the CLI lifecycle, command parsing, Textual `App.run_test()` refresh and key behavior, output routing, exclusions, severity mapping, burst grouping, cooldowns, alert storage/schema, feedback, file hashing, Event Log subscription behavior with mocked Windows APIs, and evaluation scripts.
+---
 
-The scenario runner writes to an isolated temporary watched tree and a fresh SQLite database under `Data/scenario_runs/<run-id>`. It edits a text file, creates a harmless `.exe` data stub that is never executed, copies 100 text files into a test Downloads folder, and simulates Security event 1102 through Module B's queue. It never clears a real Windows Event Log. The default run includes this simulated log-clear case, so explicitly enable it only on a test VM:
+## Running Aurora Locally
+
+Invoke Aurora via either `python -m aurora` or `aurora_cli.py` (both share the exact same CLI):
 
 ```powershell
-.\.venv\Scripts\python.exe -m scripts.run_scenarios --i-am-on-a-test-vm
+# Launch live Textual security dashboard in OBSERVE mode (safe default)
+.\.venv\Scripts\python.exe -m aurora
+
+# Launch with explicit operating mode or workload tag override
+.\.venv\Scripts\python.exe -m aurora run --mode observe
+.\.venv\Scripts\python.exe -m aurora run --mode assist --tag compile
+.\.venv\Scripts\python.exe -m aurora run --plain --quiet
+
+# Inspect live status, health, alerts, and correlated incidents
+.\.venv\Scripts\python.exe -m aurora status
+.\.venv\Scripts\python.exe -m aurora health
+.\.venv\Scripts\python.exe -m aurora alerts --limit 20
+.\.venv\Scripts\python.exe -m aurora incidents --limit 20
+.\.venv\Scripts\python.exe -m aurora incidents --inspect <incident-id-prefix>
 ```
 
-To run only non-log scenarios, select them explicitly and omit the test-VM flag:
+### Training & Managing Local ML Models
+
+Models are never shipped as untrusted `.pkl` binaries (see [Models/PROVENANCE.md](Models/PROVENANCE.md)). Train models locally from collected SQLite telemetry or a preprocessed CSV using chronological purged splits:
 
 ```powershell
+# Train anomaly + workload models from Aurora's SQLite database
+.\.venv\Scripts\python.exe -m aurora train --model-type all
+
+# Or train from a CSV file
+.\.venv\Scripts\python.exe -m aurora train --csv Data/datasets/aurora_resource_local.csv --model-type all
+
+# List, SHA-256 verify, or roll back models
+.\.venv\Scripts\python.exe -m aurora models list
+.\.venv\Scripts\python.exe -m aurora models verify
+.\.venv\Scripts\python.exe -m aurora models rollback anomaly_global
+```
+
+### Operating Modes, Approvals, Undo, and Audit Verification
+
+```powershell
+# Switch protection mode (OBSERVE | ASSIST | AUTO)
+.\.venv\Scripts\python.exe -m aurora mode assist
+
+# Inspect pending/executed actions, explicitly approve, or revert in one command
+.\.venv\Scripts\python.exe -m aurora actions --limit 20
+.\.venv\Scripts\python.exe -m aurora approve <action-id>
+.\.venv\Scripts\python.exe -m aurora undo <action-id>
+
+# Emergency kill-switch (forces OBSERVE, cancels pending actions, writes lock marker)
+.\.venv\Scripts\python.exe -m aurora panic
+.\.venv\Scripts\python.exe -m aurora panic --revert-active
+
+# Inspect or cryptographically verify the SHA-256 hash-chained audit trail
+.\.venv\Scripts\python.exe -m aurora audit --limit 25
+.\.venv\Scripts\python.exe -m aurora audit --verify
+```
+
+### Dashboard Keys & Commands
+
+| Key | Action |
+|---|---|
+| `q` | Quit and shut down cleanly |
+| `Tab` / `↑` `↓` | Navigate panels and tables |
+| `i` | Inspect latest incident explanation and timeline |
+| `n` / `d` | Mark selected alert normal / dismiss alert |
+| `p` | Pause or resume dashboard refresh |
+| `x` | Emergency panic disable (forces `OBSERVE`) |
+| `:` or `/` | Focus the command bar (`Esc` to leave) |
+
+Command-bar commands: `status`, `mode <observe|assist|auto>`, `panic`, `unpanic`, `incidents [n]`, `inspect [id]`, `actions [n]`, `approve <id>`, `reject <id>`, `undo <id>`, `models`, `health`, `workloads`, `alerts [n]`, `tag <idle|gaming|compile|browsing|stress>`, `filter <info|warn|crit|all>`, `normal [id]`, `dismiss [id]`, `pause`, `resume`, `clear`, `help`, `quit`.
+
+---
+
+## Detection & Safety Principles
+
+1. **Workload-contextual evaluation:** Aurora classifies `idle`, `browsing`, `compile`, `gaming`, `stress`, or abstains to `unknown` when ambiguous. High CPU during `compile` is evaluated against the learned `compile` profile, not `idle`. `idle` has an explicit positive definition of low CPU, GPU, and network quietness.
+2. **Anti-poisoning baseline guard:** Observations flagged as anomalous or carrying `warning`/`critical` signals are blocked from updating per-workload baselines (`blocked_baseline_updates` is tracked and exposed).
+3. **No ML-only remediation:** Incident confidence uses noisy-OR combination across independent signal sources (`process_behavior`, `network_behavior`, `file_monitor`, `event_log`, `ml_anomaly`, `baseline_deviation`, `temporal`). Statistical/ML-only incidents are strictly capped at confidence `<= 0.65` and never trigger host modification.
+4. **Immutable OS allowlists:** Critical Windows system and security processes (`lsass.exe`, `csrss.exe`, `svchost.exe`, `MsMpEng.exe`, `explorer.exe`, etc.), OS directories (`C:\Windows`, `C:\Program Files`, boot/EFI, Aurora's own paths), and loopback/private IPs are always denied.
+5. **Reversible containment only:** Only `suspend_process` (resume to undo), `quarantine_file` (SHA-256 verified vault restore), and `block_endpoint` (named single-IP Windows Firewall rule with automatic TTL expiry) are permitted.
+
+---
+
+## Measured Performance (Live Windows Multi-Workload Host)
+
+Measured with `.\.venv\Scripts\python.exe -m scripts.benchmark_defender --multi-workload --seconds 8` on a 24-logical-CPU Windows 11 laptop (NVIDIA GeForce RTX 5050 Laptop GPU) with live NVML GPU telemetry and a 64-tree pure-NumPy Isolation Forest loaded while running external CPU and disk/RAM I/O load subprocesses:
+
+| Phase | Mean CPU Overhead | Peak RSS | Collection Latency (mean / p95) | ML Inference (mean / max) | Dropped Events | Shutdown | Budget |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `idle` | **0.066%** | **74.40 MB** | 17.5 ms / 25.8 ms | **0.258 ms** / 0.314 ms | 0 | 0.093 s | PASS |
+| `cpu_burst` | **0.066%** | **74.72 MB** | 11.9 ms / 16.0 ms | **0.257 ms** / 0.319 ms | 0 | 0.125 s | PASS |
+| `io_burst` | **0.082%** | **74.85 MB** | 15.4 ms / 16.0 ms | **0.253 ms** / 0.348 ms | 0 | 0.110 s | PASS |
+
+Target budgets: `< 1.0%` normalized CPU overhead, `< 150 MB` peak RSS, `0` dropped events.
+
+Re-run on your own machine or monitor a running PID with:
+
+```powershell
+.\.venv\Scripts\python.exe -m scripts.benchmark_defender --multi-workload --seconds 15
+.\.venv\Scripts\python.exe -m scripts.overhead --pid <Aurora-PID> --minutes 5
+```
+
+### External Benchmark Training (`scripts/train_external_models.py`)
+
+Honoring the leakage-free `train`/`validation`/`test` group splits from `Data/datasets/preprocessing_manifest.json` (40k sampled rows per split, saved as SHA-256-verified JSON+NPZ under `Data/models/external/`):
+
+- **SWEAT Resource Classifier** (`cpu`/`disk`/`memory`, 476 held-out unseen benchmark runs): `61.4%` test accuracy, `0.613` test macro-F1 (val `58.5%` / `0.566`).
+- **CICIDS-2017 Network Intrusion** (strictly split by capture file/day): `89.3%` validation accuracy (`0.886` macro-F1, `99.9%` attack recall on the validation day), dropping to `56.8%` on the completely unseen test day's attack profile — illustrating why file-grouped evaluation is essential instead of leaky random splits.
+
+---
+
+## Testing, Quality Checks & Packaging
+
+```powershell
+# Full unit, integration, and safety test suite with coverage
+.\.venv\Scripts\python.exe -m pytest tests/ --cov=aurora --cov=Core --cov=Data --cov=aurora_cli --cov=aurora_ui --cov-report=term-missing
+
+# Static checks
+.\.venv\Scripts\python.exe -m ruff check aurora Core Data scripts aurora_cli.py aurora_ui.py config.py
+.\.venv\Scripts\python.exe -m mypy
+
+# Safe isolated Module B real filesystem notification scenarios
 .\.venv\Scripts\python.exe -m scripts.run_scenarios --scenario watched-edit --scenario startup-executable --scenario bulk-copy
+
+# Build one-file Windows executable (dist\Aurora.exe)
+.\build_aurora.ps1
 ```
 
-Score a completed run with its run directory:
+---
 
-```powershell
-.\.venv\Scripts\python.exe -m scripts.alert_metrics Data/scenario_runs/<run-id>
-```
+## Configuration & Runtime Paths
 
-The metrics output includes precision, recall, F1, and false alarms per hour. By default, false alarms per hour uses the scenario run's elapsed time; `--observation-hours` can provide a longer observation period.
+- `AURORA_MACHINE_ID`: sets the collector machine identifier (defaults to `laptop`; set to `auto` to use the host's `socket.gethostname()`).
+- Source checkout runtime directory: `Data/` (SQLite DB in `Data/db/aurora_metrics.db`, rotating log `Data/db/aurora.log`, audit log `Data/db/response_audit.jsonl`, models `Data/models/`, profiles `Data/workload_profiles.json`, quarantine `Data/quarantine/`).
+- Packaged `Aurora.exe` runtime directory: `%LOCALAPPDATA%\Aurora\Data`.
+- Watcher rules: [Data/watcher_config.json](Data/watcher_config.json).
 
-Export collected telemetry for a future workload or anomaly model:
+---
 
-```powershell
-.\.venv\Scripts\python.exe -m scripts.export_training_data --output Data/training\telemetry.csv
-```
+## Known Limitations & Roadmap
 
-The export contains numeric CPU, memory, disk, network, GPU, rolling, and workload-tag fields from Aurora's SQLite tables. It does not train or activate a model.
-
-Preprocess downloaded SWEAT and CICIDS 2017 archives plus Aurora telemetry:
-
-```powershell
-.\.venv\Scripts\python.exe -m scripts.preprocess_datasets
-```
-
-The command writes task-specific and combined CSV tables under `Data/datasets/`, plus `preprocessing_manifest.json` with source provenance and row counts. It does not train or activate models.
-
-`aurora_resource_sweat.csv` is the workload-classification input and
-`aurora_network_cicids.csv` is the separate network-intrusion input;
-`aurora_resource_local.csv` is retained for later Aurora-specific calibration.
-Each row retains its source file and sequence position. SWEAT rows also include
-a run ID and are split by infrastructure/benchmark/run; CICIDS rows are split
-by source file. Both use a deterministic, approximately 80/10/10 split; the
-manifest records group and row counts for each split.
-Do not train from the combined master CSV: its sources have different feature
-schemas and prediction tasks. The local telemetry export is not included in
-either external training input. Training and model integration are not
-implemented by this preprocessing command.
-
-Measure a running Aurora process against the budget of average CPU below 1% and peak RSS below 150 MB:
-
-```powershell
-.\.venv\Scripts\python.exe -m scripts.overhead --pid <Aurora-PID> --minutes 5 --output Data/scenario_runs/overhead.json
-```
-
-## Data and configuration
-
-- Source checkout: SQLite telemetry and alerts are in `Data/db/aurora_metrics.db`. Daily telemetry tables are retained for seven days; alert records are kept separately in the same database.
-- Packaged app: runtime files are in `%LOCALAPPDATA%\Aurora\Data`.
-- `AURORA_MACHINE_ID` sets the Collector v2 machine identifier; the default is `laptop`.
-- Runtime output under `Data/db`, `Data/datasets`, `Data/scenario_runs`, and CSV logs is local and ignored by Git.
-
-## Repository map
-
-```text
-Core/         Aurora schemas, alerts, and workload interface
-Data/         Collector v2, SQLite storage, Module B, watcher configuration
-scripts/      Scenario runner, alert metrics, and overhead sampler
-tests/        Unit tests (including mocked Windows API tests)
-aurora_cli.py CLI entry point for run, alerts, status, and the dashboard
-aurora_ui.py  Textual dashboard and pure presentation/command functions
-Aurora.spec   PyInstaller one-file console build definition
-build_aurora.ps1 Windows build script
-```
+- **Long-horizon hardware validation:** Live multi-workload benchmarks (`idle`, `cpu_burst`, `io_burst`) confirm CPU/RSS/latency budgets on Windows 11 + RTX 5050, while 10-minute sustained browsing/gaming/stress soak testing and elevated Windows Event Log / live `netsh` firewall verification remain to be executed by an operator.
+- **Per-host model calibration:** Local models in `Data/models/` are ignored by Git and trained per machine (`python -m aurora train`). Collect additional `browsing`, `gaming`, and `stress` sessions on your host to expand workload classification beyond the initial `idle`/`compile` calibration.
+- **Kernel/ETW depth:** Aurora operates strictly in user space via `psutil`, `watchdog`, NVML, WMI, and Windows Event Log subscriptions (no kernel driver). Very short-lived (<1s) processes between poll ticks may be missed unless captured by Event Log or file watcher signals.
+- **Git history cleanup:** Legacy `.pkl` binaries have been untracked/ignored; purging them from historical commits requires a coordinated `git filter-repo` rewrite by the repository owner.

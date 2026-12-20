@@ -4,42 +4,68 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import io
+import json
 import logging
 import logging.handlers
 import os
-import re
-import sqlite3
 import sys
 import threading
-import time
 from collections import deque
-from typing import Any, Optional
+from pathlib import Path
+from typing import Any, Callable, Iterator, Optional, TextIO
 
-from config import DB_PATH, MACHINE_ID, VALID_WORKLOAD_TAGS
+from config import (
+    AUDIT_LOG_PATH,
+    DB_PATH,
+    MACHINE_ID,
+    MODELS_DIR,
+    VALID_WORKLOAD_TAGS,
+)
+from Core.alerts import Alert
 from Core.schema_v2 import SystemSnapshotV2
-from Data.collector_v2 import run_collector, set_workload_tag
+from Data.collector_v2 import (
+    get_collector_health,
+    get_sensor_health,
+    run_collector,
+    set_workload_tag,
+)
 from Data.file_monitor import FileMonitor
 from Data.storage import MetricsDB, get_db
+from aurora.engine import DefenseEngine
+from aurora.health import get_health_registry
+from aurora.incidents import IncidentManager
+from aurora.ml.registry import ArtifactIntegrityError, ModelRegistry
+from aurora.ml.training import (
+    load_rows_from_csv,
+    load_snapshots_from_db,
+    train_anomaly_model,
+    train_workload_model,
+)
+from aurora.response.audit import AuditLog
+from aurora.response.engine import ResponseEngine
+from aurora.response.policy import OperatingMode
 from aurora_ui import AuroraApp
 
 
 LOGGER = logging.getLogger("aurora")
 
 
-class _LoggingStream:
+class _LoggingStream(io.StringIO):
     """Turn redirected collector writes into records on the configured logger."""
 
     def __init__(self, level: int):
+        super().__init__()
         self.level = level
         self.pending = ""
 
-    def write(self, value: str) -> int:
-        self.pending += value
+    def write(self, s: str) -> int:
+        self.pending += s
         while "\n" in self.pending:
             line, self.pending = self.pending.split("\n", 1)
             if line.strip():
                 LOGGER.log(self.level, "%s", line)
-        return len(value)
+        return len(s)
 
     def flush(self) -> None:
         if self.pending.strip():
@@ -47,7 +73,7 @@ class _LoggingStream:
         self.pending = ""
 
 
-def _print_alert(alert, *, stream=None) -> None:
+def _print_alert(alert: Alert, *, stream: Optional[TextIO] = None) -> None:
     print(f"{alert.severity} {alert.timestamp} {alert.title}", file=stream, flush=True)
 
 
@@ -55,22 +81,27 @@ def _run_collector(
     stop_event: threading.Event,
     quiet: bool,
     failure_event: threading.Event,
+    on_snapshot: Optional[Callable[[SystemSnapshotV2], None]] = None,
 ) -> None:
+    collector_kwargs: dict[str, Any] = {"verbose": not quiet, "stop_event": stop_event}
+    if on_snapshot is not None:
+        collector_kwargs["on_snapshot"] = on_snapshot
     try:
         if quiet:
             stdout = _LoggingStream(logging.INFO)
             stderr = _LoggingStream(logging.WARNING)
             with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-                run_collector(verbose=False, stop_event=stop_event)
+                run_collector(**collector_kwargs)
             stdout.flush()
             stderr.flush()
         else:
-            run_collector(verbose=True, stop_event=stop_event)
+            run_collector(**collector_kwargs)
     except Exception:
         LOGGER.exception("Collector stopped after an error")
         failure_event.set()
         stop_event.set()
     finally:
+        # Close only this thread's own SQLite connection (never another thread's).
         try:
             storage = get_db()
             storage.flush()
@@ -102,8 +133,9 @@ def run(
     quiet: bool = False,
     *,
     plain: bool = False,
+    mode: OperatingMode = "OBSERVE",
 ) -> int:
-    """Run telemetry and Module B until interrupted.
+    """Run telemetry, Module B, and the autonomous DefenseEngine until interrupted.
 
     The Textual dashboard is the default; ``plain`` keeps the headless alert
     stream available for scripts and background use.
@@ -114,55 +146,78 @@ def run(
         return 2
 
     if plain:
-        return _run_plain(storage, quiet=quiet)
+        return _run_plain(storage, quiet=quiet, mode=mode)
 
-    return _run_dashboard(storage)
+    return _run_dashboard(storage, mode=mode)
 
 
-def _run_plain(storage: MetricsDB, quiet: bool = False) -> int:
-    """Legacy headless mode: print one alert per line to the console."""
-    console = sys.stdout
-    seen_ids = {alert.id for alert in storage.get_alerts(limit=500)}
+def _create_defense_engine(storage: Any, *, mode: OperatingMode) -> Optional[DefenseEngine]:
+    """Create DefenseEngine only when backed by a real MetricsDB (safe for mocked CLI tests)."""
+    return DefenseEngine(storage, mode=mode) if isinstance(storage, MetricsDB) else None
+
+
+@contextlib.contextmanager
+def _runtime_session(
+    storage: Any, *, quiet: bool, mode: OperatingMode
+) -> Iterator[tuple[threading.Event, threading.Event, FileMonitor, Optional[DefenseEngine]]]:
+    """Start collector, Module B, and DefenseEngine threads with deterministic teardown."""
     stop_event = threading.Event()
     collector_failed = threading.Event()
-    monitor = FileMonitor(storage=storage)
+    defense_engine = _create_defense_engine(storage, mode=mode)
+    monitor_kwargs: dict[str, Any] = {"storage": storage}
+    if defense_engine is not None:
+        monitor_kwargs["on_alert"] = defense_engine.submit_alert
+        monitor_kwargs["enable_extended_event_logs"] = True
+    monitor = FileMonitor(**monitor_kwargs)
+    collector_args: tuple[Any, ...] = (
+        (stop_event, quiet, collector_failed, defense_engine.submit_snapshot)
+        if defense_engine is not None
+        else (stop_event, quiet, collector_failed)
+    )
     collector_thread = threading.Thread(
-        target=_run_collector,
-        args=(stop_event, quiet, collector_failed),
-        name="aurora-collector",
-        daemon=True,
+        target=_run_collector, args=collector_args, name="aurora-collector", daemon=True
     )
     monitor_thread = threading.Thread(
-        target=_start_monitor,
-        args=(monitor, stop_event),
-        name="aurora-monitor-bootstrap",
-        daemon=True,
+        target=_start_monitor, args=(monitor, stop_event), name="aurora-monitor-bootstrap", daemon=True
     )
+    if defense_engine is not None:
+        defense_engine.start()
     collector_thread.start()
     monitor_thread.start()
-
     try:
-        while not collector_failed.is_set():
-            for alert in reversed(storage.get_alerts(limit=500)):
-                if alert.id not in seen_ids:
-                    _print_alert(alert, stream=console)
-                    seen_ids.add(alert.id)
-            stop_event.wait(0.5)
-    except KeyboardInterrupt:
-        pass
+        yield stop_event, collector_failed, monitor, defense_engine
     finally:
         stop_event.set()
         try:
             monitor.stop()
         except Exception as exc:
             LOGGER.warning("Error while stopping Module B: %s", exc)
+        if defense_engine is not None:
+            defense_engine.stop(timeout=3.0)
         monitor_thread.join(timeout=3.0)
         collector_thread.join(timeout=3.0)
+        storage.flush()
         storage.close()
+
+
+def _run_plain(storage: MetricsDB, quiet: bool = False, *, mode: OperatingMode = "OBSERVE") -> int:
+    """Headless mode: print one alert per line to the console."""
+    console = sys.stdout
+    seen_ids = {alert.id for alert in storage.get_alerts(limit=500)}
+    with _runtime_session(storage, quiet=quiet, mode=mode) as (stop_event, collector_failed, _, _):
+        try:
+            while not collector_failed.is_set():
+                for alert in reversed(storage.get_alerts(limit=500)):
+                    if alert.id not in seen_ids:
+                        _print_alert(alert, stream=console)
+                        seen_ids.add(alert.id)
+                stop_event.wait(0.5)
+        except KeyboardInterrupt:
+            pass
     return 1 if collector_failed.is_set() else 0
 
 
-# ── Dashboard logging ───────────────────────────────────────────────────
+# ── Logging configuration ───────────────────────────────────────────────
 
 class _LogCaptureHandler(logging.Handler):
     """Captures recent log records so WARNING+ lines can be shown in the UI."""
@@ -179,12 +234,7 @@ _LOG_CAPTURE: Optional[_LogCaptureHandler] = None
 
 
 def _setup_dashboard_logging() -> None:
-    """Route logging to a rotating file in the data dir (never the console).
-
-    Configures the root logger so every module (aurora, collector, Module B,
-    event log) writes to the file; the capture handler keeps recent WARNING+
-    lines for the dashboard strip.
-    """
+    """Route logging to a rotating file in the data dir (never the console)."""
     global _LOG_CAPTURE
     root = logging.getLogger()
     root.handlers.clear()
@@ -206,57 +256,36 @@ def _setup_dashboard_logging() -> None:
     logging.getLogger("aurora").setLevel(logging.INFO)
 
 
+def _configure_logging(*, dashboard: bool) -> None:
+    if dashboard:
+        _setup_dashboard_logging()
+    else:
+        logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+
+
 def _recent_warnings() -> list[str]:
     """Return the most recent captured WARNING+ log lines."""
     if _LOG_CAPTURE is None:
         return []
-    lines = []
-    for record in list(_LOG_CAPTURE.records)[-6:]:
-        lines.append(f"{record.levelname[0]} {record.getMessage()[:60]}")
-    return lines
+    return [f"{record.levelname[0]} {record.getMessage()[:60]}" for record in list(_LOG_CAPTURE.records)[-6:]]
 
 
 # ── Dashboard ───────────────────────────────────────────────────────────
 
-def _run_dashboard(storage) -> int:
-    """Run the Textual UI with background collection and monitoring."""
-    stop_event = threading.Event()
-    collector_failed = threading.Event()
-    monitor = FileMonitor(storage=storage)
-    collector_thread = threading.Thread(
-        target=_run_collector,
-        args=(stop_event, True, collector_failed),
-        name="aurora-collector",
-        daemon=True,
-    )
-    monitor_thread = threading.Thread(
-        target=_start_monitor,
-        args=(monitor, stop_event),
-        name="aurora-monitor-bootstrap",
-        daemon=True,
-    )
-    collector_thread.start()
-    monitor_thread.start()
-    try:
-        AuroraApp(
-            storage,
-            machine_id=MACHINE_ID,
-            monitor=monitor,
-            warning_provider=_recent_warnings,
-            collector_failed=collector_failed,
-        ).run()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        stop_event.set()
+def _run_dashboard(storage: Any, *, mode: OperatingMode = "OBSERVE") -> int:
+    """Run the Textual UI with background collection, monitoring, and DefenseEngine."""
+    with _runtime_session(storage, quiet=True, mode=mode) as (_, collector_failed, monitor, defense_engine):
         try:
-            monitor.stop()
-        except Exception as exc:
-            LOGGER.warning("Error while stopping Module B: %s", exc)
-        monitor_thread.join(timeout=3.0)
-        collector_thread.join(timeout=3.0)
-        storage.flush()
-        storage.close()
+            AuroraApp(
+                storage,
+                machine_id=MACHINE_ID,
+                monitor=monitor,
+                defense_engine=defense_engine,
+                warning_provider=_recent_warnings,
+                collector_failed=collector_failed,
+            ).run()
+        except KeyboardInterrupt:
+            pass
     return 1 if collector_failed.is_set() else 0
 
 
@@ -319,36 +348,67 @@ def _display_value(value: Optional[float], suffix: str = "", digits: int = 1) ->
     return f"{value:.{digits}f}{suffix}"
 
 
-def _database_counts() -> dict[str, int]:
+def _database_counts(storage: Optional[MetricsDB] = None) -> dict[str, int]:
     """Return total telemetry samples, alerts, and file observations."""
-    with sqlite3.connect(DB_PATH) as connection:
-        tables = [
-            row[0]
-            for row in connection.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name GLOB 'metrics_[0-9]*'"
-            )
-            if re.fullmatch(r"metrics_\d{8}", row[0])
-        ]
-        samples = sum(connection.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0] for table in tables)
-        alerts = connection.execute("SELECT COUNT(*) FROM alerts").fetchone()[0]
-        observations = connection.execute("SELECT COUNT(*) FROM file_observations").fetchone()[0]
-    return {"snapshots": samples, "alerts": alerts, "file_observations": observations}
+    db = storage or get_db()
+    return {
+        "snapshots": db.count_snapshots(),
+        "alerts": db.count_alerts(),
+        "file_observations": db.count_file_observations(),
+    }
+
+
+def _print_defense_and_db_summary(
+    storage: MetricsDB, counts: dict[str, int], latest: Optional[SystemSnapshotV2] = None
+) -> None:
+    """Print database counts, model registry, protection mode, and sensor health."""
+    inc_mgr = IncidentManager(storage)
+    resp = ResponseEngine(storage=storage, incidents=inc_mgr)
+    models = ModelRegistry(MODELS_DIR).list_models()
+    active_models = [
+        f"{name}@{info['active_version']}({'ok' if info['verified'] else 'FAIL'})"
+        for name, info in sorted(models.items())
+        if info.get("active_version")
+    ]
+    sensors = get_sensor_health()
+    col_health = get_collector_health()
+    col_state = col_health.state if col_health.running else ("idle-cli" if latest else "not-running")
+    nvml_state = (
+        sensors["nvml"].state
+        if sensors["nvml"].state != "starting"
+        else ("available" if (latest and latest.gpu_util_pct is not None) else "unknown")
+    )
+    lhm_state = (
+        sensors["lhm"].state
+        if sensors["lhm"].state != "starting"
+        else ("available" if (latest and latest.cpu_package_temp_c is not None) else "unavailable")
+    )
+
+    print("\nDefense & Models")
+    mode_label = f"PANIC/{resp.mode}" if resp.emergency_disabled else resp.mode
+    print(f"  Protection mode:    {mode_label}")
+    print(f"  Active ML models:   {', '.join(active_models) if active_models else 'none (baseline-only)'}")
+    print(f"  Sensors:            collector={col_state}, nvml={nvml_state}, lhm={lhm_state}")
+
+    print("\nDatabase")
+    print(f"  Snapshots:          {counts['snapshots']}")
+    print(f"  Alerts recorded:    {counts['alerts']}")
+    print(f"  Incidents recorded: {inc_mgr.count_incidents()}")
+    print(f"  Response actions:   {len(resp.list_actions(limit=1000))}")
+    print(f"  File observations:  {counts['file_observations']}")
 
 
 def show_status() -> int:
-    """Print the latest snapshot and SQLite counts as a readable console report."""
+    """Print the latest snapshot, defense posture, and SQLite counts."""
     storage = get_db()
     latest = storage.get_latest(MACHINE_ID)
-    counts = _database_counts()
+    counts = _database_counts(storage)
 
     print("Aurora status")
     print("=============")
     if latest is None:
         print("No telemetry samples found.")
-        print("\nDatabase")
-        print(f"  Snapshots:          {counts['snapshots']}")
-        print(f"  Alerts recorded:    {counts['alerts']}")
-        print(f"  File observations:  {counts['file_observations']}")
+        _print_defense_and_db_summary(storage, counts, None)
         return 0
 
     bw_rolling_avg, bw_spike_avg, bw_samples = _bandwidth_averages(storage, MACHINE_ID)
@@ -422,47 +482,245 @@ def show_status() -> int:
     print(f"  CPU:                {_display_value(latest.collector_cpu_pct, '%', 2)}")
     print(f"  Memory:             {_display_value(latest.collector_rss_mb, ' MB', 2)}")
 
-    print("\nDatabase")
-    print(f"  Snapshots:          {counts['snapshots']}")
-    print(f"  Alerts recorded:    {counts['alerts']}")
-    print(f"  File observations:  {counts['file_observations']}")
+    _print_defense_and_db_summary(storage, counts, latest)
+    return 0
+
+
+def cmd_train(args: argparse.Namespace) -> int:
+    """Train and verify local anomaly and/or workload ML models without data leakage."""
+    registry = ModelRegistry(args.models_dir or MODELS_DIR)
+    if args.csv:
+        X, labels = load_rows_from_csv(args.csv, limit=args.limit)
+    else:
+        storage = get_db()
+        X, labels = load_snapshots_from_db(storage, limit=args.limit or 50_000)
+
+    if X.shape[0] < 30:
+        print(
+            f"Not enough telemetry samples to train safely (found {X.shape[0]}, need >= 30). "
+            "Run Aurora first to collect baseline telemetry or pass --csv.",
+            file=sys.stderr,
+        )
+        return 2
+
+    reports: list[dict[str, Any]] = []
+    if args.model_type in {"anomaly", "all"}:
+        if args.workload and args.workload != "global":
+            mask = [lbl == args.workload for lbl in labels]
+            subset = X[mask]
+            if subset.shape[0] < 30:
+                print(f"Need >= 30 rows for workload '{args.workload}', found {subset.shape[0]}", file=sys.stderr)
+                return 2
+            rep = train_anomaly_model(
+                subset,
+                registry=registry,
+                model_name=f"anomaly_{args.workload}",
+                workload=args.workload,
+                seed=args.seed,
+            )
+        else:
+            rep = train_anomaly_model(X, registry=registry, model_name="anomaly_global", workload="global", seed=args.seed)
+        reports.append({"model": rep.model_name, "version": rep.version, "metrics": rep.metrics})
+
+    if args.model_type in {"workload", "all"}:
+        try:
+            rep = train_workload_model(X, labels, registry=registry, seed=args.seed)
+            reports.append({"model": rep.model_name, "version": rep.version, "metrics": rep.metrics})
+        except ValueError as exc:
+            if args.model_type == "workload":
+                print(f"Workload training skipped: {exc}", file=sys.stderr)
+                return 2
+            LOGGER.info("Workload classifier skipped: %s", exc)
+
+    print(json.dumps({"trained": reports}, indent=2))
+    return 0
+
+
+def cmd_models(args: argparse.Namespace) -> int:
+    registry = ModelRegistry(args.models_dir or MODELS_DIR)
+    if args.action == "list":
+        print(json.dumps(registry.list_models(), indent=2))
+        return 0
+    if args.action == "verify":
+        models = registry.list_models()
+        ok = True
+        for name, info in models.items():
+            ver = info.get("active_version")
+            if not ver:
+                continue
+            try:
+                registry.verify_version(name, ver)
+                print(f"OK   {name}@{ver}")
+            except ArtifactIntegrityError as exc:
+                print(f"FAIL {name}@{ver}: {exc}", file=sys.stderr)
+                ok = False
+        return 0 if ok else 1
+    if args.action == "rollback":
+        if not args.name:
+            print("Specify a model name to roll back.", file=sys.stderr)
+            return 2
+        try:
+            manifest = registry.rollback(args.name)
+            print(f"Rolled back {args.name} to verified version {manifest.version}")
+            return 0
+        except (FileNotFoundError, ValueError, ArtifactIntegrityError) as exc:
+            print(f"Rollback failed: {exc}", file=sys.stderr)
+            return 2
+    return 2
+
+
+def cmd_incidents(args: argparse.Namespace) -> int:
+    mgr = IncidentManager(get_db())
+    if args.inspect:
+        inc = next(
+            (i for i in mgr.get_incidents(limit=200) if i.id == args.inspect or i.id.startswith(args.inspect)),
+            None,
+        )
+        if inc is None:
+            print(f"Incident not found: {args.inspect}", file=sys.stderr)
+            return 1
+        print(json.dumps(inc.to_dict(), indent=2))
+        return 0
+    for inc in mgr.get_incidents(limit=args.limit):
+        print(
+            f"{inc.id[:8]}  {inc.severity.upper():8s}  conf={inc.confidence:.2f}  "
+            f"status={inc.response_status:16s}  sources={','.join(inc.sources)}  {inc.title}"
+        )
+    return 0
+
+
+def cmd_response(args: argparse.Namespace) -> int:
+    storage = get_db()
+    mgr = IncidentManager(storage)
+    resp = ResponseEngine(storage=storage, incidents=mgr)
+    if args.command == "actions":
+        for act in resp.list_actions(limit=args.limit):
+            print(
+                f"{act.action_id}  {act.status:10s}  {act.action_type:16s}  "
+                f"mode={act.mode:7s}  inc={act.incident_id[:8]}  target={act.target}"
+            )
+        return 0
+    if args.command == "mode":
+        try:
+            new_mode = resp.set_mode(args.value, actor="cli")
+            print(f"Protection mode set to {new_mode}")
+            return 0
+        except (ValueError, RuntimeError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+    if args.command == "panic":
+        cancelled = resp.emergency_disable(actor="cli", revert_active=bool(args.revert_active))
+        print(f"Emergency autonomous disable active (OBSERVE forced; cancelled {cancelled} pending actions).")
+        return 0
+    if args.command == "approve":
+        try:
+            rec = resp.approve_action(args.action_id, actor="cli")
+            print(f"Action {rec.action_id} ({rec.action_type}) -> {rec.status}")
+            return 0
+        except (KeyError, ValueError, PermissionError) as exc:
+            print(f"Approve failed: {exc}", file=sys.stderr)
+            return 2
+    if args.command == "undo":
+        try:
+            rec = resp.undo_action(args.action_id, actor="cli")
+            print(f"Action {rec.action_id} ({rec.action_type}) reverted")
+            return 0
+        except (KeyError, ValueError, OSError, RuntimeError) as exc:
+            print(f"Undo failed: {exc}", file=sys.stderr)
+            return 2
+    return 2
+
+
+def cmd_audit(args: argparse.Namespace) -> int:
+    log = AuditLog(args.path or AUDIT_LOG_PATH)
+    if args.verify:
+        ok, count, msg = log.verify_chain()
+        print(f"Audit chain: {'VALID' if ok else 'TAMPERED'} ({count} entries; {msg})")
+        return 0 if ok else 1
+    for entry in log.read_recent(limit=args.limit):
+        print(f"{entry['timestamp']}  {entry['event_type']:17s}  {entry['mode']:7s}  {entry['summary']}")
+    return 0
+
+
+def cmd_health() -> int:
+    reg = get_health_registry()
+    data = {k: v.to_dict() for k, v in reg.snapshot_all().items()}
+    print(json.dumps({"overall": reg.overall_state(), "components": data}, indent=2))
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Aurora telemetry and file monitor")
+    parser = argparse.ArgumentParser(description="Aurora workload-aware autonomous host defender")
     subparsers = parser.add_subparsers(dest="command")
 
-    run_parser = subparsers.add_parser("run", help="collect telemetry and monitor files (default)")
-    run_parser.add_argument("--tag", choices=sorted(VALID_WORKLOAD_TAGS), help="workload tag")
+    run_parser = subparsers.add_parser("run", help="collect telemetry, run ML defense, and open dashboard (default)")
+    run_parser.add_argument("--tag", choices=sorted(VALID_WORKLOAD_TAGS), help="workload tag override")
     run_parser.add_argument("--quiet", action="store_true", help="suppress collector sample output")
     run_parser.add_argument(
         "--plain",
         action="store_true",
         help="headless mode: print one alert per line (no dashboard)",
     )
+    run_parser.add_argument(
+        "--mode",
+        choices=["observe", "assist", "auto"],
+        default="observe",
+        help="autonomous response operating mode (default: observe)",
+    )
+
     alerts_parser = subparsers.add_parser("alerts", help="print recent alerts from SQLite")
     alerts_parser.add_argument("--limit", type=int, default=20, help="number of recent alerts")
-    status_parser = subparsers.add_parser("status", help="print latest snapshot and database counts")
+    subparsers.add_parser("status", help="print latest snapshot and database counts")
+    subparsers.add_parser("health", help="print component health registry snapshot")
+
+    inc_parser = subparsers.add_parser("incidents", help="list or inspect correlated security incidents")
+    inc_parser.add_argument("--limit", type=int, default=20)
+    inc_parser.add_argument("--inspect", type=str, default=None, help="incident ID or prefix to inspect")
+
+    train_parser = subparsers.add_parser("train", help="train local ML models using leakage-free chronological splits")
+    train_parser.add_argument("--csv", type=Path, default=None, help="optional CSV dataset path (default: SQLite DB)")
+    train_parser.add_argument("--model-type", choices=["anomaly", "workload", "all"], default="all")
+    train_parser.add_argument("--workload", type=str, default="global", help="workload slice for anomaly model")
+    train_parser.add_argument("--models-dir", type=Path, default=None)
+    train_parser.add_argument("--limit", type=int, default=None)
+    train_parser.add_argument("--seed", type=int, default=42)
+
+    models_parser = subparsers.add_parser("models", help="list, verify, or roll back local model artifacts")
+    models_parser.add_argument("action", choices=["list", "verify", "rollback"], nargs="?", default="list")
+    models_parser.add_argument("name", nargs="?", default=None, help="model name for rollback")
+    models_parser.add_argument("--models-dir", type=Path, default=None)
+
+    actions_parser = subparsers.add_parser("actions", help="list response actions")
+    actions_parser.add_argument("--limit", type=int, default=20)
+    mode_parser = subparsers.add_parser("mode", help="set protection mode (observe, assist, auto)")
+    mode_parser.add_argument("value", choices=["observe", "assist", "auto"])
+    panic_parser = subparsers.add_parser("panic", help="emergency disable autonomous remediation")
+    panic_parser.add_argument("--revert-active", action="store_true", help="also revert active containment actions")
+    approve_parser = subparsers.add_parser("approve", help="approve and execute a pending ASSIST action")
+    approve_parser.add_argument("action_id", type=str)
+    undo_parser = subparsers.add_parser("undo", help="revert an executed containment action")
+    undo_parser.add_argument("action_id", type=str)
+
+    audit_parser = subparsers.add_parser("audit", help="inspect or cryptographically verify response audit log")
+    audit_parser.add_argument("--limit", type=int, default=25)
+    audit_parser.add_argument("--verify", action="store_true", help="verify SHA-256 hash chain integrity")
+    audit_parser.add_argument("--path", type=Path, default=None)
 
     command_args = list(sys.argv[1:] if argv is None else argv)
-    if not command_args or command_args[0].startswith("-"):
+    if not command_args or (command_args[0].startswith("-") and command_args[0] not in {"-h", "--help"}):
         command_args.insert(0, "run")
     args = parser.parse_args(command_args)
-    if args.command in (None, "run") and not args.plain:
-        # Dashboard mode: logging goes to a rotating file, never the console.
-        _setup_dashboard_logging()
+    is_run = args.command in (None, "run")
+    is_plain = bool(getattr(args, "plain", False))
+    _configure_logging(dashboard=is_run and not is_plain)
+
+    if is_run:
+        mode_val: OperatingMode = str(getattr(args, "mode", "observe")).upper()  # type: ignore[assignment]
         return run(
             tag=getattr(args, "tag", None),
-            quiet=True,
-            plain=False,
-        )
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    if args.command in (None, "run"):
-        return run(
-            tag=getattr(args, "tag", None),
-            quiet=getattr(args, "quiet", False),
-            plain=getattr(args, "plain", False),
+            quiet=True if not is_plain else bool(getattr(args, "quiet", False)),
+            plain=is_plain,
+            mode=mode_val,
         )
     if args.command == "alerts":
         if args.limit < 0:
@@ -470,6 +728,18 @@ def main(argv: list[str] | None = None) -> int:
         return show_alerts(args.limit)
     if args.command == "status":
         return show_status()
+    if args.command == "health":
+        return cmd_health()
+    if args.command == "incidents":
+        return cmd_incidents(args)
+    if args.command == "train":
+        return cmd_train(args)
+    if args.command == "models":
+        return cmd_models(args)
+    if args.command in {"actions", "mode", "panic", "approve", "undo"}:
+        return cmd_response(args)
+    if args.command == "audit":
+        return cmd_audit(args)
     return 2
 
 

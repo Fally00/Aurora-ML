@@ -14,9 +14,7 @@ Signals:
 
 from __future__ import annotations
 
-import json
 import logging
-import os
 import platform
 import sys
 import threading
@@ -25,7 +23,7 @@ import math
 from collections import deque
 from datetime import datetime
 from pathlib import Path
-from typing import Optional, List, Tuple, Dict, Any
+from typing import Optional, List, Tuple, Dict, Any, Callable
 
 import psutil
 
@@ -35,7 +33,7 @@ _ROOT = _HERE.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from config import (
+from config import (  # noqa: E402
     POLL_INTERVAL_V2,
     ROLLING_WINDOW_V2,
     DB_FLUSH_INTERVAL,
@@ -46,10 +44,25 @@ from config import (
     WORKLOAD_TAG_FILE,
     VALID_WORKLOAD_TAGS,
 )
-from Core.schema_v2 import SystemSnapshotV2, ProcessInfo
-from Data.storage import get_db
+from Core.schema_v2 import SystemSnapshotV2, ProcessInfo  # noqa: E402
+from Data.storage import get_db  # noqa: E402
+from aurora.health import ComponentHealth, get_health_registry  # noqa: E402
 
 LOGGER = logging.getLogger(__name__)
+_COLLECTOR_HEALTH = get_health_registry().get("collector")
+_NVML_HEALTH = get_health_registry().get("sensor_nvml")
+_LHM_HEALTH = get_health_registry().get("sensor_lhm")
+
+
+def get_collector_health() -> ComponentHealth:
+    return _COLLECTOR_HEALTH.snapshot(stale_after_seconds=max(5.0, POLL_INTERVAL_V2 * 5.0))
+
+
+def get_sensor_health() -> dict[str, ComponentHealth]:
+    return {
+        "nvml": _NVML_HEALTH.snapshot(),
+        "lhm": _LHM_HEALTH.snapshot(),
+    }
 
 # ── Global state for sensors ────────────────────────────────────────────────
 
@@ -77,17 +90,30 @@ def _init_nvml() -> bool:
         nvml.nvmlInit()
         _nvml_handle = nvml
         _nvml_initialized = True
+        _NVML_HEALTH.record_success(driver="nvml")
         return True
     except Exception as e:
         if not _nvml_warning_logged:
+            LOGGER.warning("NVML unavailable: %s", e)
             print(f"[Collector] NVML unavailable: {e}", file=sys.stderr)
             _nvml_warning_logged = True
+        _NVML_HEALTH.record_degraded(f"NVML unavailable: {e}", recoverable=False)
         _nvml_initialized = True
         return False
 
 
+def _nvml_optional(label: str, reader: Callable[[], Any]) -> Any:
+    """Read an optional NVML sensor; log debug diagnostics on unsupported counters."""
+    try:
+        return reader()
+    except Exception as exc:
+        LOGGER.debug("Optional NVML sensor %s unavailable: %s", label, exc)
+        return None
+
+
 def _get_gpu_metrics() -> Dict[str, Any]:
     """Collect all GPU metrics via NVML. Returns dict with NaN/None on failure."""
+    global _nvml_warning_logged
     if not _init_nvml() or _nvml_handle is None:
         return _empty_gpu_metrics()
 
@@ -110,61 +136,46 @@ def _get_gpu_metrics() -> Dict[str, Any]:
         mem_total_mb = mem.total / (1024 ** 2)
         mem_pct = (mem.used / mem.total) * 100 if mem.total > 0 else 0.0
 
-        # Temperature
-        try:
-            temp = nvml.nvmlDeviceGetTemperature(handle, nvml.NVML_TEMPERATURE_GPU)
-        except Exception:
-            temp = None
+        # Optional NVML counters (vary across laptop/desktop GPUs)
+        temp = _nvml_optional(
+            "temperature", lambda: nvml.nvmlDeviceGetTemperature(handle, nvml.NVML_TEMPERATURE_GPU)
+        )
+        raw_power = _nvml_optional("power_usage", lambda: nvml.nvmlDeviceGetPowerUsage(handle))
+        power = raw_power / 1000.0 if raw_power is not None else None
+        raw_limit = _nvml_optional(
+            "power_limit", lambda: nvml.nvmlDeviceGetPowerManagementLimitConstraints(handle)[1]
+        )
+        power_limit = raw_limit / 1000.0 if raw_limit is not None else None
+        core_clock = _nvml_optional(
+            "core_clock", lambda: nvml.nvmlDeviceGetClockInfo(handle, nvml.NVML_CLOCK_GRAPHICS)
+        )
+        mem_clock = _nvml_optional(
+            "mem_clock", lambda: nvml.nvmlDeviceGetClockInfo(handle, nvml.NVML_CLOCK_MEM)
+        )
+        fan = _nvml_optional("fan_speed", lambda: nvml.nvmlDeviceGetFanSpeed(handle))
 
-        # Power
-        try:
-            power = nvml.nvmlDeviceGetPowerUsage(handle) / 1000.0  # mW to W
-        except Exception:
-            power = None
-        try:
-            power_limit = nvml.nvmlDeviceGetPowerManagementLimitConstraints(handle)[1] / 1000.0
-        except Exception:
-            power_limit = None
-
-        # Clocks
-        try:
-            core_clock = nvml.nvmlDeviceGetClockInfo(handle, nvml.NVML_CLOCK_GRAPHICS)
-        except Exception:
-            core_clock = None
-        try:
-            mem_clock = nvml.nvmlDeviceGetClockInfo(handle, nvml.NVML_CLOCK_MEM)
-        except Exception:
-            mem_clock = None
-
-        # Fan
-        try:
-            fan = nvml.nvmlDeviceGetFanSpeed(handle)
-        except Exception:
-            fan = None
-
-        # Throttle reasons
+        # Throttle reasons (support both legacy UPPER_SNAKE and nvidia-ml-py camelCase constants)
         throttle_reasons = []
-        try:
-            throttle = nvml.nvmlDeviceGetCurrentClocksThrottleReasons(handle)
-            if throttle & nvml.NVML_CLOCKS_THROTTLE_REASON_GPU_IDLE:
-                throttle_reasons.append("gpu_idle")
-            if throttle & nvml.NVML_CLOCKS_THROTTLE_REASON_APPLICATIONS_CLOCKS_SETTING:
-                throttle_reasons.append("app_clock_setting")
-            if throttle & nvml.NVML_CLOCKS_THROTTLE_REASON_SW_POWER_CAP:
-                throttle_reasons.append("sw_power_cap")
-            if throttle & nvml.NVML_CLOCKS_THROTTLE_REASON_HW_POWER_CAP:
-                throttle_reasons.append("hw_power_cap")
-            if throttle & nvml.NVML_CLOCKS_THROTTLE_REASON_SW_THERMAL:
-                throttle_reasons.append("sw_thermal")
-            if throttle & nvml.NVML_CLOCKS_THROTTLE_REASON_HW_THERMAL:
-                throttle_reasons.append("hw_thermal")
-            if throttle & nvml.NVML_CLOCKS_THROTTLE_REASON_HW_POWER_BRAKE:
-                throttle_reasons.append("hw_power_brake")
-            if throttle & nvml.NVML_CLOCKS_THROTTLE_REASON_SYNC_BOOST:
-                throttle_reasons.append("sync_boost")
-        except Exception:
-            pass
+        throttle = _nvml_optional(
+            "throttle_reasons", lambda: nvml.nvmlDeviceGetCurrentClocksThrottleReasons(handle)
+        )
+        if throttle is not None:
+            reason_flags = (
+                ("gpu_idle", "NVML_CLOCKS_THROTTLE_REASON_GPU_IDLE", "nvmlClocksThrottleReasonGpuIdle"),
+                ("app_clock_setting", "NVML_CLOCKS_THROTTLE_REASON_APPLICATIONS_CLOCKS_SETTING", "nvmlClocksThrottleReasonApplicationsClocksSetting"),
+                ("sw_power_cap", "NVML_CLOCKS_THROTTLE_REASON_SW_POWER_CAP", "nvmlClocksThrottleReasonSwPowerCap"),
+                ("hw_power_cap", "NVML_CLOCKS_THROTTLE_REASON_HW_POWER_CAP", "nvmlClocksThrottleReasonHwSlowdown"),
+                ("sw_thermal", "NVML_CLOCKS_THROTTLE_REASON_SW_THERMAL", "nvmlClocksThrottleReasonSwThermalSlowdown"),
+                ("hw_thermal", "NVML_CLOCKS_THROTTLE_REASON_HW_THERMAL", "nvmlClocksThrottleReasonHwThermalSlowdown"),
+                ("hw_power_brake", "NVML_CLOCKS_THROTTLE_REASON_HW_POWER_BRAKE", "nvmlClocksThrottleReasonHwPowerBrakeSlowdown"),
+                ("sync_boost", "NVML_CLOCKS_THROTTLE_REASON_SYNC_BOOST", "nvmlClocksThrottleReasonSyncBoost"),
+            )
+            for label, upper_attr, camel_attr in reason_flags:
+                mask = getattr(nvml, upper_attr, getattr(nvml, camel_attr, 0))
+                if mask and (throttle & mask):
+                    throttle_reasons.append(label)
 
+        _NVML_HEALTH.record_success()
         return {
             "gpu_util_pct": float(gpu_util),
             "gpu_mem_used_mb": mem_used_mb,
@@ -180,8 +191,10 @@ def _get_gpu_metrics() -> Dict[str, Any]:
         }
     except Exception as e:
         if not _nvml_warning_logged:
+            LOGGER.warning("NVML error while polling GPU metrics: %s", e)
             print(f"[Collector] NVML error: {e}", file=sys.stderr)
             _nvml_warning_logged = True
+        _NVML_HEALTH.record_error(e, recoverable=True)
         return _empty_gpu_metrics()
 
 
@@ -216,10 +229,12 @@ def _init_lhm() -> bool:
         import wmi
         _lhm_handle = wmi.WMI(namespace="root\\LibreHardwareMonitor")
         _lhm_initialized = True
+        _LHM_HEALTH.record_success()
         return True
     except Exception as e:
         LOGGER.debug("LibreHardwareMonitor initialization failed: %s", e)
         _warn_lhm_unavailable()
+        _LHM_HEALTH.record_degraded(f"LibreHardwareMonitor unavailable: {e}", recoverable=False)
         _lhm_initialized = True
         return False
 
@@ -250,10 +265,14 @@ def _get_cpu_package_temp_and_clocks() -> Tuple[Optional[float], List[float]]:
 
         if package_temp is None and not core_clocks:
             _warn_lhm_unavailable()
+            _LHM_HEALTH.record_degraded("No LHM CPU sensors returned", recoverable=True)
+        else:
+            _LHM_HEALTH.record_success()
         return package_temp, core_clocks
     except Exception as e:
         LOGGER.debug("LibreHardwareMonitor sensor read failed: %s", e)
         _warn_lhm_unavailable()
+        _LHM_HEALTH.record_error(e, recoverable=True)
         return None, []
 
 
@@ -311,7 +330,8 @@ def _get_top_gpu_processes(n: int = 5) -> List[ProcessInfo]:
 
         procs.sort(key=lambda p: p.gpu_memory_mb or 0, reverse=True)
         return procs[:n]
-    except Exception:
+    except Exception as exc:
+        LOGGER.debug("NVML process enumeration failed: %s", exc)
         return []
 
 
@@ -323,11 +343,11 @@ def get_workload_tag() -> str:
     with _workload_tag_lock:
         try:
             if Path(WORKLOAD_TAG_FILE).exists():
-                tag = Path(WORKLOAD_TAG_FILE).read_text().strip().lower()
+                tag = Path(WORKLOAD_TAG_FILE).read_text(encoding="utf-8").strip().lower()
                 if tag in VALID_WORKLOAD_TAGS:
                     _workload_tag = tag
-        except Exception:
-            pass
+        except OSError as exc:
+            LOGGER.debug("Could not read workload tag file %s: %s", WORKLOAD_TAG_FILE, exc)
         return _workload_tag
 
 
@@ -349,11 +369,11 @@ def set_workload_tag(tag: str) -> bool:
 
 # ── Main Snapshot ───────────────────────────────────────────────────────────
 
-_prev_net: Optional[psutil._common.snicstats] = None
+_prev_net: Any = None
 _prev_net_time: Optional[float] = None
-_cpu_history = deque(maxlen=ROLLING_WINDOW_V2)
-_ram_history = deque(maxlen=ROLLING_WINDOW_V2)
-_bw_history = deque(maxlen=ROLLING_WINDOW_V2)
+_cpu_history: deque[float] = deque(maxlen=ROLLING_WINDOW_V2)
+_ram_history: deque[float] = deque(maxlen=ROLLING_WINDOW_V2)
+_bw_history: deque[float] = deque(maxlen=ROLLING_WINDOW_V2)
 
 
 def take_snapshot() -> SystemSnapshotV2:
@@ -489,6 +509,7 @@ def run_collector(
     duration_seconds: Optional[int] = None,
     verbose: bool = True,
     stop_event: Optional[threading.Event] = None,
+    on_snapshot: Optional[Callable[[SystemSnapshotV2], None]] = None,
 ) -> None:
     """Main polling loop. Writes to SQLite until duration or stop event."""
     if verbose:
@@ -497,6 +518,7 @@ def run_collector(
         print(f"[Collector v2] Workload tag: {get_workload_tag()} (edit {WORKLOAD_TAG_FILE} to change)")
         print("-" * 60)
 
+    _COLLECTOR_HEALTH.mark_starting(poll_interval_s=POLL_INTERVAL_V2)
     db = get_db()
     db.prune_old_data()
     start_time = time.monotonic()
@@ -511,6 +533,15 @@ def run_collector(
             snap = take_snapshot()
             buffer.append(snap)
             snapshot_num += 1
+            _COLLECTOR_HEALTH.record_success(
+                snapshots=snapshot_num,
+                latency_ms=round((time.monotonic() - loop_start) * 1000.0, 2),
+            )
+            if on_snapshot is not None:
+                try:
+                    on_snapshot(snap)
+                except Exception as exc:
+                    LOGGER.warning("Snapshot observer callback failed: %s", exc)
 
             if verbose:
                 gpu_str = f"GPU: {snap.gpu_util_pct:.1f}% {snap.gpu_temp_c:.1f}°C" if snap.gpu_util_pct is not None else "GPU: N/A"
@@ -554,9 +585,13 @@ def run_collector(
     except KeyboardInterrupt:
         if verbose:
             print("\n[Collector] Stopped by user.")
+    except Exception as exc:
+        _COLLECTOR_HEALTH.record_error(exc, recoverable=False, fatal=True)
+        raise
     finally:
         if buffer:
             db.insert_batch(buffer)
+        _COLLECTOR_HEALTH.mark_stopped(snapshots=snapshot_num)
         if verbose:
             print(f"[Collector] Done. Total snapshots: {snapshot_num}")
 

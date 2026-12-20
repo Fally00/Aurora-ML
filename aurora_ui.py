@@ -7,7 +7,7 @@ import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Callable, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 from rich.text import Text
 from textual import events
@@ -20,6 +20,7 @@ from Core.alerts import Alert
 from Core.schema_v2 import SystemSnapshotV2
 from Data.collector_v2 import set_workload_tag
 from Data.storage import MetricsDB
+from aurora.incidents import Incident
 
 
 _BAR_FULL = "█"
@@ -27,6 +28,7 @@ _BAR_EMPTY = "░"
 _SPARK_CHARS = "▁▂▃▄▅▆▇█"
 _VALID_TAGS = {"idle", "gaming", "compile", "browsing", "stress"}
 _VALID_FILTERS = {"info", "warn", "crit", "all"}
+_VALID_MODES = {"observe", "assist", "auto"}
 _SEVERITY_NAMES = {"warn": "warning", "crit": "critical"}
 _SEVERITY_COLORS = {"critical": "bold red", "warning": "yellow", "info": "cyan"}
 
@@ -48,21 +50,31 @@ def parse_command(line: str) -> Optional[ParsedCommand]:
 
     name = parts[0].lower()
     args = parts[1:]
-    no_arg = {"status", "pause", "resume", "clear", "help", "quit"}
+    no_arg = {
+        "status", "pause", "resume", "clear", "help", "quit",
+        "panic", "unpanic", "models", "health", "workloads",
+    }
     if name in no_arg and not args:
         return ParsedCommand(name)
     if name == "tag" and len(args) == 1 and args[0].lower() in _VALID_TAGS:
         return ParsedCommand(name, args[0].lower())
+    if name == "mode" and len(args) == 1 and args[0].lower() in _VALID_MODES:
+        return ParsedCommand(name, args[0].lower())
     if name == "filter" and len(args) == 1 and args[0].lower() in _VALID_FILTERS:
         return ParsedCommand(name, args[0].lower())
-    if name == "alerts" and len(args) <= 1:
+    if name in {"alerts", "incidents", "actions"} and len(args) <= 1:
         if not args:
             return ParsedCommand(name)
         if args[0].isdigit():
             return ParsedCommand(name, args[0])
-    if name in {"normal", "dismiss"} and len(args) <= 1:
+    if name in {"normal", "dismiss", "inspect"} and len(args) <= 1:
         return ParsedCommand(name, args[0] if args else None)
-    if name in {"tag", "filter", "alerts", "normal", "dismiss"}:
+    if name in {"approve", "reject", "undo"} and len(args) == 1:
+        return ParsedCommand(name, args[0])
+    if name in {
+        "tag", "mode", "filter", "alerts", "incidents", "actions",
+        "normal", "dismiss", "inspect", "approve", "reject", "undo",
+    }:
         raise ValueError(f"Invalid arguments for {name}. Type help.")
     raise ValueError(f"Unknown command '{parts[0]}'. Type help.")
 
@@ -121,16 +133,57 @@ def header_text(
     module_b: str,
     collector_cpu: Optional[float],
     collector_rss_mb: Optional[float],
+    *,
+    mode: str = "OBSERVE",
+    emergency_disabled: bool = False,
+    workload: Optional[str] = None,
+    workload_confidence: Optional[float] = None,
+    behavioral_status: str = "learning",
+    ml_state: str = "baseline-only",
 ) -> Text:
     hours, remainder = divmod(max(0, uptime_seconds), 3600)
     minutes, seconds = divmod(remainder, 60)
     cpu = "N/A" if collector_cpu is None else f"{collector_cpu:.1f}%"
     rss = "N/A" if collector_rss_mb is None else f"{collector_rss_mb:.1f} MB"
+    mode_badge = "PANIC/OBSERVE" if emergency_disabled else mode
+    wl_part = (
+        f"wl={workload}({int(round((workload_confidence or 0.0) * 100))}%)"
+        if workload
+        else f"wl={tag}"
+    )
+    style = "bold red" if emergency_disabled else ("bold yellow" if mode == "AUTO" else "bold cyan")
     return Text(
-        f"AURORA  {machine_id}  tag={tag}  {timestamp}  "
-        f"up {hours}:{minutes:02d}:{seconds:02d}  {module_b}  "
-        f"collector {cpu} / {rss}  Module A: not trained yet",
-        style="bold cyan",
+        f"AURORA  {machine_id}  MODE={mode_badge}  {wl_part}  tag={tag}  "
+        f"state={behavioral_status}  {timestamp}  up {hours}:{minutes:02d}:{seconds:02d}  "
+        f"{module_b}  ML:{ml_state}  self {cpu}/{rss}",
+        style=style,
+        no_wrap=True,
+        overflow="ellipsis",
+    )
+
+
+def defense_summary_text(
+    defense_state: Any,
+    *,
+    process_count: int,
+    open_incidents: int = 0,
+    pending_actions: int = 0,
+) -> Text:
+    """Render operational defense, workload, ML, and incident status card."""
+    if defense_state is None:
+        return Text(f"Processes: {process_count}\nMode: OBSERVE | ML: baseline-only", style="dim")
+    mode = "PANIC/OBSERVE" if defense_state.emergency_disabled else defense_state.mode
+    ml_state = defense_state.ml_status.get("state", "baseline-only")
+    models_cnt = len(defense_state.ml_status.get("anomaly_models", {}))
+    if defense_state.ml_status.get("workload_model"):
+        models_cnt += 1
+    wl_conf = int(round(defense_state.workload_confidence * 100))
+    return Text(
+        f"DEFENSE {mode} ({defense_state.overall_health})  State: {defense_state.behavioral_status}\n"
+        f"Workload: {defense_state.workload} ({wl_conf}% {defense_state.workload_source})  "
+        f"ML: {ml_state} ({models_cnt} models, {defense_state.latest_inference_ms:.1f}ms)\n"
+        f"Incidents: {open_incidents}  Pending: {pending_actions}  "
+        f"Procs: {defense_state.active_processes_count or process_count}  ExtNet: {defense_state.external_connections_count}",
         no_wrap=True,
         overflow="ellipsis",
     )
@@ -289,6 +342,8 @@ class AuroraApp(App[None]):
         Binding("n", "mark_normal", "Normal", show=False),
         Binding("d", "dismiss_alert", "Dismiss", show=False),
         Binding("p", "toggle_pause", "Pause", show=False),
+        Binding("i", "inspect_latest_incident", "Inspect", show=False),
+        Binding("x", "emergency_panic", "Panic", show=False),
         Binding("escape", "cancel_command", "Cancel", show=False),
     ]
 
@@ -298,6 +353,7 @@ class AuroraApp(App[None]):
         *,
         machine_id: str = "laptop",
         monitor: object = None,
+        defense_engine: Any = None,
         warning_provider: Optional[Callable[[], Sequence[str]]] = None,
         tag_setter: Callable[[str], bool] = set_workload_tag,
         collector_failed: Optional[threading.Event] = None,
@@ -306,6 +362,7 @@ class AuroraApp(App[None]):
         self.storage = storage
         self.machine_id = machine_id
         self.monitor = monitor
+        self.defense_engine = defense_engine
         self.warning_provider = warning_provider or (lambda: ())
         self.tag_setter = tag_setter
         self.collector_failed = collector_failed
@@ -317,6 +374,7 @@ class AuroraApp(App[None]):
         self.history: list[SystemSnapshotV2] = []
         self.alerts: list[Alert] = []
         self.visible_alerts: list[Alert] = []
+        self.incidents: list[Incident] = []
 
     def compose(self) -> ComposeResult:
         yield Static("Aurora - waiting for telemetry", id="header")
@@ -331,14 +389,14 @@ class AuroraApp(App[None]):
         with Grid(id="tables-grid"):
             with Vertical(classes="table-panel"):
                 yield Static("PROCESSES — top CPU and GPU", classes="table-title")
-                table = DataTable(id="processes", cursor_type="row", zebra_stripes=True)
+                table: DataTable[Text] = DataTable(id="processes", cursor_type="row", zebra_stripes=True)
                 table.add_columns("PID", "Process", "CPU %", "GPU MB", "Source")
                 yield table
             with Vertical(classes="table-panel"):
                 yield Static("ALERTS", id="alerts-title", classes="table-title")
-                table = DataTable(id="alerts", cursor_type="row", zebra_stripes=True)
-                table.add_columns("Time", "Severity", "Alert")
-                yield table
+                alert_table: DataTable[Text] = DataTable(id="alerts", cursor_type="row", zebra_stripes=True)
+                alert_table.add_columns("Time", "Severity", "Alert")
+                yield alert_table
         console = RichLog(id="console", wrap=False, max_lines=500)
         console.border_title = "CONSOLE"
         yield console
@@ -354,10 +412,10 @@ class AuroraApp(App[None]):
         self._apply_responsive_layout(event.size.height)
 
     def _apply_responsive_layout(self, height: int) -> None:
-        if not self.is_mounted:
+        if not self.is_running:
             return
         compact = height < 34
-        sizes = (
+        sizes: dict[str, int | str] = (
             {
                 "#header": 1,
                 "#warning-strip": 1,
@@ -381,7 +439,7 @@ class AuroraApp(App[None]):
             widget.styles.height = widget_height
             if widget_id in {"#metrics-grid", "#tables-grid"}:
                 widget.styles.min_height = 8 if compact else 10
-            else:
+            elif isinstance(widget_height, int):
                 widget.styles.min_height = widget_height
 
     def on_key(self, event: events.Key) -> None:
@@ -398,17 +456,28 @@ class AuroraApp(App[None]):
         self.latest = self.storage.get_latest(self.machine_id)
         self.history = list(reversed(self.storage.query(machine_id=self.machine_id, limit=60)))
         self.alerts = self.storage.get_alerts(limit=self.alert_limit)
+        if self.defense_engine is not None:
+            self.incidents = self.defense_engine.incidents.get_incidents(limit=100, include_closed=False)
+        else:
+            self.incidents = []
         self._render_widgets()
 
     def _render_widgets(self) -> None:
         timestamp = datetime.now().strftime("%H:%M:%S")
         module_b = "Module B: starting"
         if self.monitor is not None:
-            worker = getattr(self.monitor, "_worker", None)
-            if worker is not None and worker.is_alive():
+            if getattr(self.monitor, "is_active", False):
                 module_b = f"Module B: active ({getattr(self.monitor, 'watched_root_count', 0)} roots)"
-            elif worker is not None:
+            elif getattr(self.monitor, "_worker", None) is not None:
                 module_b = "Module B: stopped"
+
+        dstate = self.defense_engine.state_snapshot() if self.defense_engine is not None else None
+        pending_actions = (
+            sum(1 for a in self.defense_engine.response.list_actions(limit=100) if a.status == "pending")
+            if self.defense_engine is not None
+            else 0
+        )
+
         self.query_one("#header", Static).update(
             header_text(
                 self.machine_id,
@@ -418,6 +487,12 @@ class AuroraApp(App[None]):
                 module_b,
                 self.latest.collector_cpu_pct if self.latest else None,
                 self.latest.collector_rss_mb if self.latest else None,
+                mode=dstate.mode if dstate else "OBSERVE",
+                emergency_disabled=dstate.emergency_disabled if dstate else False,
+                workload=dstate.workload if dstate else None,
+                workload_confidence=dstate.workload_confidence if dstate else None,
+                behavioral_status=dstate.behavioral_status if dstate else "learning",
+                ml_state=dstate.ml_status.get("state", "baseline-only") if dstate else "baseline-only",
             )
         )
         warnings = list(self.warning_provider())
@@ -439,14 +514,20 @@ class AuroraApp(App[None]):
         process_table.clear()
         process_rows_data = process_rows(self.latest)
         self.query_one("#process-summary", Static).update(
-            f"Processes: {len(process_rows_data)}"
+            defense_summary_text(
+                dstate,
+                process_count=len(process_rows_data),
+                open_incidents=len(self.incidents),
+                pending_actions=pending_actions,
+            )
         )
         for row in process_rows_data:
             process_table.add_row(*(self._cell(value) for value in row))
 
         counts = alert_counts(self.alerts)
+        inc_suffix = f"  |  INCIDENTS {len(self.incidents)}" if self.defense_engine is not None else ""
         self.query_one("#alerts-title", Static).update(
-            f"ALERTS  {counts['critical']} crit  {counts['warning']} warn  {counts['info']} info"
+            f"ALERTS  {counts['critical']} crit  {counts['warning']} warn  {counts['info']} info{inc_suffix}"
         )
         self.visible_alerts = filtered_alerts(self.alerts, self.severity_filter)
         alert_table = self.query_one("#alerts", DataTable)
@@ -477,27 +558,41 @@ class AuroraApp(App[None]):
         if command is not None:
             self.execute_command(command)
 
+    def _require_defense(self) -> Any:
+        if self.defense_engine is None:
+            self.write_console("Defense engine is not active in this session.")
+        return self.defense_engine
+
     def execute_command(self, command: ParsedCommand) -> None:
         name, argument = command.name, command.argument
         if name == "help":
             self.write_console(
-                "status | alerts [n] | tag <tag> | filter <info|warn|crit|all> | "
-                "normal [id] | dismiss [id] | pause | resume | clear | help | quit"
+                "status | mode <observe|assist|auto> | panic | unpanic | incidents [n] | inspect [id] | "
+                "actions [n] | approve <id> | reject <id> | undo <id> | models | health | workloads | "
+                "alerts [n] | tag <tag> | filter <info|warn|crit|all> | normal/dismiss [id] | pause/resume | quit"
             )
         elif name == "status":
             if self.latest is None:
                 self.write_console("No telemetry samples yet.")
             else:
+                mode_str = f" MODE={self.defense_engine.response.mode}" if self.defense_engine else ""
                 self.write_console(
                     f"{self.latest.timestamp} CPU {self.latest.cpu_pct:.1f}% "
-                    f"MEM {self.latest.ram_pct:.1f}% DISK {self.latest.disk_pct:.1f}%"
+                    f"MEM {self.latest.ram_pct:.1f}% DISK {self.latest.disk_pct:.1f}%{mode_str}"
                 )
+        elif name in {"mode", "panic", "unpanic", "incidents", "inspect", "actions", "approve", "reject", "undo", "models", "health", "workloads"}:
+            engine = self._require_defense()
+            if engine is None:
+                return
+            self._execute_defense_command(engine, name, argument)
         elif name == "alerts":
             self.alert_limit = max(1, int(argument)) if argument else 500
             self.refresh_data()
             self.write_console(f"Showing up to {self.alert_limit} alerts.")
         elif name == "tag" and argument:
             if self.tag_setter(argument):
+                if self.defense_engine is not None:
+                    self.defense_engine.workload_engine.set_manual_override(argument)
                 self.write_console(f"Workload tag set to {argument}.")
                 self.refresh_data()
             else:
@@ -519,6 +614,87 @@ class AuroraApp(App[None]):
             self._update_alert(name, argument)
         elif name == "quit":
             self.exit()
+
+    def _execute_defense_command(self, engine: Any, name: str, argument: Optional[str]) -> None:
+        if name == "mode" and argument:
+            try:
+                new_mode = engine.response.set_mode(argument, actor="dashboard")
+                self.write_console(f"Protection mode switched to {new_mode}.")
+                self.refresh_data()
+            except (ValueError, RuntimeError) as exc:
+                self.write_console(str(exc))
+        elif name == "panic":
+            cancelled = engine.response.emergency_disable(actor="dashboard")
+            self.write_console(
+                f"EMERGENCY DISABLE ENGAGED: forced OBSERVE mode (cancelled {cancelled} pending actions)."
+            )
+            self.refresh_data()
+        elif name == "unpanic":
+            engine.response.reset_emergency_disable(actor="dashboard")
+            self.write_console("Emergency disable cleared; remaining in OBSERVE mode.")
+            self.refresh_data()
+        elif name == "incidents":
+            limit = max(1, int(argument)) if argument else 10
+            incs = engine.incidents.get_incidents(limit=limit)
+            if not incs:
+                self.write_console("No incidents recorded.")
+            for inc in incs:
+                self.write_console(
+                    f"[{inc.id[:8]}] {inc.severity.upper()} conf={inc.confidence:.2f} "
+                    f"status={inc.response_status} sources={','.join(inc.sources)} :: {inc.title}"
+                )
+        elif name == "inspect":
+            self._inspect_incident(argument)
+        elif name == "actions":
+            limit = max(1, int(argument)) if argument else 10
+            acts = engine.response.list_actions(limit=limit)
+            if not acts:
+                self.write_console("No response actions recorded.")
+            for act in acts:
+                self.write_console(
+                    f"[{act.action_id}] {act.status.upper()} {act.action_type} ({act.mode}) "
+                    f"inc={act.incident_id[:8]} target={act.target}"
+                )
+        elif name == "approve" and argument:
+            try:
+                rec = engine.response.approve_action(argument, actor="dashboard")
+                self.write_console(f"Action {rec.action_id} ({rec.action_type}) -> {rec.status}.")
+                self.refresh_data()
+            except (KeyError, ValueError, PermissionError) as exc:
+                self.write_console(f"Approve failed: {exc}")
+        elif name == "reject" and argument:
+            try:
+                rec = engine.response.reject_action(argument, actor="dashboard")
+                self.write_console(f"Action {rec.action_id} rejected.")
+                self.refresh_data()
+            except KeyError as exc:
+                self.write_console(f"Reject failed: {exc}")
+        elif name == "undo" and argument:
+            try:
+                rec = engine.response.undo_action(argument, actor="dashboard")
+                self.write_console(f"Action {rec.action_id} ({rec.action_type}) reverted.")
+                self.refresh_data()
+            except (KeyError, ValueError, OSError, RuntimeError) as exc:
+                self.write_console(f"Undo failed: {exc}")
+        elif name == "models":
+            st = engine.ml.status_summary()
+            self.write_console(
+                f"ML state={st['state']} anomaly={st['anomaly_models']} "
+                f"workload={st['workload_model']} blocked_poison={st['blocked_baseline_updates']}"
+            )
+        elif name == "health":
+            ds = engine.state_snapshot()
+            parts = [f"{k}={v['state']}" for k, v in sorted(ds.health_summary.items())]
+            self.write_console(f"Overall={ds.overall_health} | " + ", ".join(parts))
+        elif name == "workloads":
+            ds = engine.state_snapshot()
+            profs = [
+                f"{k}:{v['samples']}{'*' if v['mature'] else ''}"
+                for k, v in sorted(ds.baseline_summary.items())
+            ]
+            self.write_console(
+                f"Active={ds.workload}({ds.workload_confidence:.2f}) | Profiles(*=mature): " + ", ".join(profs)
+            )
 
     def _selected_alert_id(self, requested: Optional[str]) -> Optional[str]:
         if requested:
@@ -570,6 +746,33 @@ class AuroraApp(App[None]):
     def action_dismiss_alert(self) -> None:
         if self.focused is not self.query_one("#command", Input):
             self._update_alert("dismiss", None)
+
+    def _inspect_incident(self, requested: Optional[str]) -> None:
+        if self.defense_engine is None:
+            self.write_console("Defense engine is not active.")
+            return
+        incs = self.defense_engine.incidents.get_incidents(limit=100)
+        target: Optional[Incident] = None
+        if requested:
+            target = next((i for i in incs if i.id == requested or i.id.startswith(requested)), None)
+        elif incs:
+            target = incs[0]
+        if target is None:
+            self.write_console("No matching incident found.")
+            return
+        self.write_console(f"=== INCIDENT {target.id[:8]} ({target.severity.upper()}, conf={target.confidence:.2f}) ===")
+        self.write_console(target.explanation)
+        if target.timeline:
+            steps = " -> ".join(f"{e['source']}:{e['rule_id']}" for e in target.timeline[:5])
+            self.write_console(f"Timeline: {steps}")
+
+    def action_inspect_latest_incident(self) -> None:
+        if self.focused is not self.query_one("#command", Input):
+            self._inspect_incident(None)
+
+    def action_emergency_panic(self) -> None:
+        if self.focused is not self.query_one("#command", Input):
+            self.execute_command(ParsedCommand("panic"))
 
     def action_toggle_pause(self) -> None:
         if self.focused is self.query_one("#command", Input):

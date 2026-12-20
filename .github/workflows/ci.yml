@@ -1,23 +1,9 @@
-# .github/workflows/ci.yml
 name: CI
 on: [push, pull_request]
-jobs:
-  test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - run: pip install -r requirements-dev.txt
-      - run: python -m pytest tests/ -q
 
-  package:
-    needs: test
+jobs:
+  quality:
+    name: Lint, Type Check & Dependency Integrity
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -25,6 +11,55 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -r requirements-dev.txt
+      - name: Verify dependency consistency
+        run: pip check
+      - name: Verify no committed pickle binaries
+        shell: pwsh
+        run: |
+          $pkls = git ls-files "*.pkl" "*.joblib"
+          if ($pkls) {
+            throw "Untrusted pickle binaries must not be committed to git: $pkls"
+          }
+      - name: Ruff lint
+        run: python -m ruff check aurora Core Data scripts aurora_cli.py aurora_ui.py config.py
+      - name: Mypy static type check
+        run: python -m mypy
+
+  test-windows:
+    name: Windows Authoritative Test Suite
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements-dev.txt
+      - name: Run pytest with coverage
+        run: python -m pytest tests/ --cov=aurora --cov=Core --cov=Data --cov=aurora_cli --cov=aurora_ui --cov-report=term-missing --cov-fail-under=65
+
+  portability-linux:
+    name: Cross-Platform Portability Check (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements-dev.txt
+      - name: Run portable unit tests
+        run: python -m pytest tests/ -q
+
+  package:
+    name: Windows One-File Build & Smoke Test
+    needs: [quality, test-windows]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # Install only production dependencies + PyInstaller (never training deps).
+      - run: pip install -r requirements.txt pyinstaller==6.22.3
       - name: Build Aurora.exe
         shell: pwsh
         run: |
@@ -32,3 +67,13 @@ jobs:
           if (-not (Test-Path "dist\Aurora.exe")) {
             throw "Aurora.exe was not created"
           }
+      - name: Smoke test Aurora.exe
+        shell: pwsh
+        run: |
+          .\dist\Aurora.exe --help
+          if ($LASTEXITCODE -ne 0) {
+            throw "Aurora.exe --help exited with $LASTEXITCODE"
+          }
+      - name: Record build SHA-256
+        shell: pwsh
+        run: Get-FileHash dist\Aurora.exe -Algorithm SHA256

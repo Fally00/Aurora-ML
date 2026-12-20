@@ -1,0 +1,312 @@
+"""Strict safety policies, immutable OS allowlists, and abstention gates."""
+
+from __future__ import annotations
+
+import ipaddress
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Literal, Mapping, Optional
+
+from aurora.incidents import Incident
+from config import DATA_DIR, ROOT_DIR
+
+OperatingMode = Literal["OBSERVE", "ASSIST", "AUTO"]
+VALID_MODES: frozenset[str] = frozenset({"OBSERVE", "ASSIST", "AUTO"})
+
+# Immutable set of critical Windows / security / system processes that Aurora
+# must NEVER suspend, modify, or touch under any mode.
+PROTECTED_PROCESS_NAMES: frozenset[str] = frozenset({
+    "system",
+    "system idle process",
+    "registry",
+    "smss.exe",
+    "csrss.exe",
+    "wininit.exe",
+    "services.exe",
+    "lsass.exe",
+    "lsaiso.exe",
+    "winlogon.exe",
+    "svchost.exe",
+    "dwm.exe",
+    "explorer.exe",
+    "fontdrvhost.exe",
+    "memory compression",
+    "spoolsv.exe",
+    "msmpeng.exe",
+    "nissrv.exe",
+    "securityhealthservice.exe",
+    "securityhealthsystray.exe",
+    "smartscreen.exe",
+    "windefend",
+    "audiodg.exe",
+    "sihost.exe",
+    "taskhostw.exe",
+    "ctfmon.exe",
+    "conhost.exe",
+    "runtimebroker.exe",
+    "searchindexer.exe",
+    "ntoskrnl.exe",
+    "aurora.exe",
+})
+
+# Path prefixes that must NEVER be quarantined or modified automatically.
+PROTECTED_PATH_PREFIXES: tuple[str, ...] = (
+    "c:\\windows\\",
+    "c:\\program files\\",
+    "c:\\program files (x86)\\",
+    "c:\\programdata\\microsoft\\windows defender\\",
+    "c:\\programdata\\microsoft\\windows\\",
+    "c:\\boot\\",
+    "c:\\efi\\",
+    "/bin/",
+    "/sbin/",
+    "/usr/",
+    "/etc/",
+    "/lib/",
+    "/System/",
+)
+
+ALLOWED_REVERSIBLE_ACTIONS: frozenset[str] = frozenset({
+    "suspend_process",
+    "quarantine_file",
+    "block_endpoint",
+})
+
+
+@dataclass(frozen=True, slots=True)
+class PolicyDecision:
+    """Result of evaluating a proposed response against Aurora's safety policy."""
+
+    outcome: Literal["execute", "require_approval", "abstain", "deny"]
+    action_type: str
+    reason: str
+    reversible: bool = True
+    checks_passed: list[str] = field(default_factory=list)
+    checks_failed: list[str] = field(default_factory=list)
+
+
+class SafetyPolicy:
+    """Enforces mode rules, allowlists, confidence/corroboration gates, and abstention."""
+
+    def __init__(
+        self,
+        *,
+        auto_confidence_threshold: float = 0.85,
+        assist_confidence_threshold: float = 0.65,
+        min_sources_for_auto: int = 2,
+        allowlisted_processes: Optional[set[str]] = None,
+        allowlisted_paths: Optional[set[str]] = None,
+        allowlisted_ips: Optional[set[str]] = None,
+        own_pid: Optional[int] = None,
+    ) -> None:
+        self.auto_confidence_threshold = auto_confidence_threshold
+        self.assist_confidence_threshold = assist_confidence_threshold
+        self.min_sources_for_auto = max(2, min_sources_for_auto)
+        self.allowlisted_processes = {p.casefold() for p in (allowlisted_processes or set())}
+        self.allowlisted_paths = {self._norm(p) for p in (allowlisted_paths or set())}
+        self.allowlisted_ips = set(allowlisted_ips or set())
+        self.own_pid = os.getpid() if own_pid is None else own_pid
+        self._protected_roots = (
+            self._norm(ROOT_DIR),
+            self._norm(DATA_DIR),
+        )
+
+    @staticmethod
+    def _norm(path: str) -> str:
+        return os.path.normcase(os.path.abspath(path)).lower().replace("/", "\\")
+
+    def is_protected_process(self, *, pid: Optional[int] = None, name: str = "", exe_path: str = "") -> tuple[bool, str]:
+        if pid is not None and (pid <= 4 or pid == self.own_pid):
+            return True, f"PID {pid} is a protected system or Aurora self PID"
+        name_l = name.strip().casefold()
+        if name_l in PROTECTED_PROCESS_NAMES:
+            return True, f"Process {name!r} is in the immutable protected Windows process list"
+        if name_l in self.allowlisted_processes:
+            return True, f"Process {name!r} is explicitly allowlisted"
+        if exe_path:
+            protected_path, reason = self.is_protected_path(exe_path)
+            if protected_path:
+                return True, f"Process executable resides in protected path ({reason})"
+        return False, ""
+
+    def is_protected_path(self, path: str) -> tuple[bool, str]:
+        if not path or not path.strip():
+            return True, "empty path"
+        norm = self._norm(path)
+        for prefix in PROTECTED_PATH_PREFIXES:
+            p_norm = prefix.replace("/", "\\").lower()
+            if norm.startswith(p_norm):
+                return True, f"matches protected OS prefix {prefix}"
+        for root in self._protected_roots:
+            if norm == root or norm.startswith(root.rstrip("\\") + "\\"):
+                return True, "inside Aurora installation or data directory"
+        for allowed in self.allowlisted_paths:
+            if norm == allowed or norm.startswith(allowed.rstrip("\\") + "\\"):
+                return True, "matches user allowlisted path"
+        if Path(path).is_dir():
+            return True, "directories are never quarantined"
+        return False, ""
+
+    def is_protected_ip(self, ip: str) -> tuple[bool, str]:
+        if not ip:
+            return True, "empty IP"
+        if ip in self.allowlisted_ips:
+            return True, f"IP {ip} is allowlisted"
+        try:
+            addr = ipaddress.ip_address(ip)
+        except ValueError:
+            return True, f"invalid IP address {ip!r}"
+        if addr.is_loopback or addr.is_private or addr.is_link_local or addr.is_multicast or addr.is_unspecified:
+            return True, f"non-routable/local IP {ip} cannot be blocked"
+        return False, ""
+
+    def evaluate(
+        self,
+        incident: Incident,
+        *,
+        mode: OperatingMode,
+        emergency_disabled: bool = False,
+        explicit_approval: bool = False,
+    ) -> PolicyDecision:
+        """Evaluate whether an incident's recommended action is safe and permitted."""
+        rec: Mapping[str, Any] = incident.recommended_response or {}
+        action_type = str(rec.get("action_type", "none"))
+        target: Mapping[str, Any] = rec.get("target") or {}
+        passed: list[str] = []
+        failed: list[str] = []
+
+        if action_type == "none":
+            return PolicyDecision("abstain", "none", "No remediation action recommended.", checks_passed=passed)
+
+        if action_type not in ALLOWED_REVERSIBLE_ACTIONS:
+            return PolicyDecision(
+                "deny",
+                action_type,
+                f"Action {action_type!r} is not in the reversible allowlist.",
+                reversible=False,
+                checks_failed=[f"unsupported_action:{action_type}"],
+            )
+        passed.append("reversible_action_type")
+
+        # Hard safety checks (apply even with explicit approval so Aurora NEVER harms OS!)
+        if action_type == "suspend_process":
+            prot, why = self.is_protected_process(
+                pid=target.get("pid"),
+                name=str(target.get("name", "")),
+                exe_path=str(target.get("exe_path", "")),
+            )
+            if prot:
+                failed.append(f"protected_process:{why}")
+                return PolicyDecision("deny", action_type, f"Refused: {why}", checks_passed=passed, checks_failed=failed)
+            passed.append("target_process_not_protected")
+
+        elif action_type == "quarantine_file":
+            prot, why = self.is_protected_path(str(target.get("path", "")))
+            if prot:
+                failed.append(f"protected_path:{why}")
+                return PolicyDecision("deny", action_type, f"Refused: {why}", checks_passed=passed, checks_failed=failed)
+            passed.append("target_path_not_protected")
+
+        elif action_type == "block_endpoint":
+            prot, why = self.is_protected_ip(str(target.get("remote_ip", "")))
+            if prot:
+                failed.append(f"protected_ip:{why}")
+                return PolicyDecision("deny", action_type, f"Refused: {why}", checks_passed=passed, checks_failed=failed)
+            passed.append("target_ip_not_protected")
+
+        # ML score alone can NEVER justify host modification.
+        if not incident.has_non_ml_corroboration():
+            failed.append("ml_only_no_host_corroboration")
+            return PolicyDecision(
+                "abstain",
+                action_type,
+                "Abstained: ML/statistical score alone never justifies host remediation.",
+                checks_passed=passed,
+                checks_failed=failed,
+            )
+        passed.append("non_ml_corroboration_present")
+
+        # Mode and emergency-disable gates
+        if emergency_disabled:
+            failed.append("emergency_disable_active")
+            return PolicyDecision(
+                "abstain",
+                action_type,
+                "Abstained: emergency autonomous disable switch is active.",
+                checks_passed=passed,
+                checks_failed=failed,
+            )
+
+        if mode == "OBSERVE":
+            return PolicyDecision(
+                "abstain",
+                action_type,
+                "OBSERVE mode: recorded recommendation only; system never modified.",
+                checks_passed=passed,
+            )
+
+        if mode == "ASSIST":
+            if explicit_approval:
+                passed.append("explicit_user_approval")
+                return PolicyDecision(
+                    "execute",
+                    action_type,
+                    "ASSIST mode: explicitly approved by operator.",
+                    checks_passed=passed,
+                )
+            if incident.confidence < self.assist_confidence_threshold:
+                failed.append("below_assist_confidence")
+                return PolicyDecision(
+                    "abstain",
+                    action_type,
+                    f"Abstained: confidence {incident.confidence:.2f} < {self.assist_confidence_threshold:.2f}.",
+                    checks_passed=passed,
+                    checks_failed=failed,
+                )
+            return PolicyDecision(
+                "require_approval",
+                action_type,
+                "ASSIST mode: queued for explicit operator approval before execution.",
+                checks_passed=passed,
+            )
+
+        # AUTO mode: strict multi-source corroboration + high confidence required
+        if explicit_approval:
+            passed.append("explicit_user_approval")
+            return PolicyDecision("execute", action_type, "Explicitly approved by operator.", checks_passed=passed)
+
+        if len(incident.sources) < self.min_sources_for_auto:
+            failed.append(f"insufficient_sources:{len(incident.sources)}<{self.min_sources_for_auto}")
+            return PolicyDecision(
+                "require_approval",
+                action_type,
+                (
+                    f"AUTO abstained (needs >= {self.min_sources_for_auto} independent sources, "
+                    f"got {len(incident.sources)}); downgraded to operator approval."
+                ),
+                checks_passed=passed,
+                checks_failed=failed,
+            )
+        passed.append("multi_source_corroboration")
+
+        if incident.confidence < self.auto_confidence_threshold:
+            failed.append(f"below_auto_confidence:{incident.confidence:.2f}<{self.auto_confidence_threshold:.2f}")
+            return PolicyDecision(
+                "require_approval",
+                action_type,
+                (
+                    f"AUTO abstained (confidence {incident.confidence:.2f} < "
+                    f"{self.auto_confidence_threshold:.2f}); downgraded to operator approval."
+                ),
+                checks_passed=passed,
+                checks_failed=failed,
+            )
+        passed.append("auto_confidence_met")
+
+        return PolicyDecision(
+            "execute",
+            action_type,
+            f"AUTO policy satisfied ({len(incident.sources)} sources, confidence {incident.confidence:.2f}).",
+            checks_passed=passed,
+        )

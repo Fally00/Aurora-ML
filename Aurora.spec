@@ -10,7 +10,7 @@ hiddenimports = [
     "win32evtlog",
     "win32event",
     "win32evtlogutil",
-] + collect_submodules("textual")
+] + collect_submodules("textual") + collect_submodules("aurora")
 
 a = Analysis(
     ["aurora_cli.py"],

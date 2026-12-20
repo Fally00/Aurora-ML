@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import socket
 import sys
 
 
@@ -25,8 +26,14 @@ ROLLING_WINDOW_V2 = 60
 DB_FLUSH_INTERVAL = 1.0
 DB_BATCH_SIZE = 10
 
-# Machine identifier: "laptop" | "desktop" | auto-detect via hostname
-MACHINE_ID = os.environ.get("AURORA_MACHINE_ID", "laptop")
+# Machine identifier: set AURORA_MACHINE_ID to a custom label, or set it to
+# "auto" to derive from the host name. Defaults to "laptop" for backward
+# compatibility with existing telemetry and tests.
+_raw_machine_id = os.environ.get("AURORA_MACHINE_ID", "laptop").strip()
+if _raw_machine_id.lower() == "auto":
+    MACHINE_ID = socket.gethostname() or "laptop"
+else:
+    MACHINE_ID = _raw_machine_id or "laptop"
 
 # Schema version for v2 snapshots
 SCHEMA_VERSION = 2
@@ -41,5 +48,14 @@ RETENTION_DAYS = 7
 # Workload tag file (re-read each cycle)
 WORKLOAD_TAG_FILE = os.path.join(DATA_DIR, "workload_tag.txt")
 
-# Valid workload tags
+# Valid workload tags (user-assignable labels)
 VALID_WORKLOAD_TAGS = {"idle", "gaming", "compile", "browsing", "stress"}
+
+# Autonomous defender runtime paths
+MODELS_DIR = os.path.join(DATA_DIR, "models")
+PROFILES_PATH = os.path.join(DATA_DIR, "workload_profiles.json")
+QUARANTINE_DIR = os.path.join(DATA_DIR, "quarantine")
+AUDIT_LOG_PATH = os.path.join(DATA_DIR, "db", "response_audit.jsonl")
+AUTONOMY_CONFIG_PATH = os.path.join(DATA_DIR, "autonomy_mode.json")
+EMERGENCY_DISABLE_FILE = os.path.join(DATA_DIR, "autonomy_disabled")
+

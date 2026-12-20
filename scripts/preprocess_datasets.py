@@ -6,7 +6,6 @@ import argparse
 import csv
 import hashlib
 import json
-import math
 import re
 import sqlite3
 import sys
@@ -20,8 +19,8 @@ _ROOT = Path(__file__).resolve().parents[1]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from Core.schema_v2 import daily_table_name
-from config import DB_PATH
+from Data.storage import _validated_table, list_metric_tables  # noqa: E402
+from config import DB_PATH  # noqa: E402
 
 
 RESOURCE_COLUMNS = [
@@ -150,41 +149,19 @@ def classify_network_label(label: object) -> tuple[str, str]:
         return "benign", "benign"
     if "DDOS" in text:
         return "attack", "ddos"
-    if "HULK" in text.upper():
+    if any(tok in text for tok in ("HULK", "GOLDENEYE", "SLOWLORIS", "SLOWHTTP", "HEARTBLEED")):
         return "attack", "dos"
-    if "GOLDENEYE" in text.upper():
-        return "attack", "dos"
-    if "SLOWLORIS" in text.upper():
-        return "attack", "dos"
-    if "SLOWHTTP" in text.upper():
-        return "attack", "dos"
-    if "HEARTBLEED" in text.upper():
-        return "attack", "dos"
-    if "PATATOR" in text.upper():
+    if "PATATOR" in text:
         return "attack", "brute_force"
-    if "PORTSCAN" in text.upper() or "PORT SCAN" in text.upper():
+    if "PORTSCAN" in text or "PORT SCAN" in text:
         return "attack", "port_scan"
-    if "BOT" in text.upper():
+    if "BOT" in text:
         return "attack", "bot"
-    if "INFILTRATION" in text.upper():
+    if "INFILTRATION" in text:
         return "attack", "infiltration"
-    if "WEB" in text.upper() or "XSS" in text.upper() or "SQL" in text.upper():
+    if any(tok in text for tok in ("WEB", "XSS", "SQL")):
         return "attack", "web_attack"
     return "attack", "other"
-
-
-def _csv_rows(path: str | Path, output: Path, columns: list[str], limit: int | None = None) -> int:
-    rows = 0
-    with output.open("a", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=columns)
-        for frame in pd.read_csv(path, chunksize=100_000, low_memory=False):
-            frame = frame.replace([float("inf"), float("-inf")], pd.NA)
-            for record in frame.to_dict(orient="records"):
-                writer.writerow({column: record.get(column) for column in columns})
-                rows += 1
-                if limit is not None and rows >= limit:
-                    return rows
-    return rows
 
 
 def process_sweat(zip_path: Path, output: Path, limit: int | None = None) -> tuple[int, dict]:
@@ -363,66 +340,53 @@ def process_aurora(db_path: Path, output: Path, limit: int | None = None) -> tup
 
     connection = sqlite3.connect(db_path)
     try:
-        tables = [
-            row[0] for row in connection.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'"
-            )
-            if re.fullmatch(r"metrics_\d{8}", row[0])
-        ]
-    finally:
+        tables = list_metric_tables(connection)
         if not tables:
-            connection.close()
             return 0, {"database_exists": True, "metric_tables": 0}
 
-    rows_written = 0
-    columns = [
-        "timestamp", "workload_tag", "cpu_pct", "cpu_delta", "cpu_rolling_mean",
-        "cpu_rolling_std", "cpu_per_core_pct", "ram_pct", "ram_used_mb",
-        "ram_available_mb", "disk_pct", "disk_free_gb", "disk_total_gb",
-        "bandwidth_kbps", "packet_rate_pps", "gpu_util_pct", "gpu_mem_pct",
-        "gpu_temp_c", "cpu_package_temp_c", "sda_placeholder",
-    ]
-    with output.open("a", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=RESOURCE_COLUMNS)
-        for table in sorted(tables):
-            cursor = connection.execute(
-                f'SELECT timestamp,workload_tag,cpu_pct,cpu_delta,cpu_rolling_mean,'
-                f'cpu_rolling_std,cpu_per_core_pct,ram_pct,ram_used_mb,ram_available_mb,'
-                f'disk_pct,disk_free_gb,disk_total_gb,bandwidth_kbps,packet_rate_pps,'
-                f'gpu_util_pct,gpu_mem_pct,gpu_temp_c,cpu_package_temp_c '
-                f'FROM "{table}" ORDER BY timestamp_ns ASC'
-            )
-            for sequence_index, row in enumerate(cursor):
-                workload = _clean_label(row[1]).lower()
-                if not workload:
-                    workload = "idle"
-                record = {
-                    "timestamp": row[0],
-                    "source": "aurora_local",
-                    "source_label": workload,
-                    "task": "workload_classification",
-                    "source_file": table,
-                    "run_id": table,
-                    "sequence_index": sequence_index,
-                    "label": f"workload_{workload}" if workload in {"idle", "gaming", "compile", "browsing", "stress"} else "workload_unknown",
-                    "label_family": workload,
-                    "cpu_pct": row[2],
-                    "ram_pct": row[7],
-                    "ram_used_gb": None if row[8] is None else row[8] / 1024.0,
-                    "disk_pct": row[10],
-                    "network_kbps": row[13],
-                    "packet_rate_pps": row[14],
-                    "gpu_util_pct": row[15],
-                    "gpu_mem_pct": row[16],
-                    "gpu_temp_c": row[17],
-                }
-                writer.writerow(record)
-                rows_written += 1
-                if limit is not None and rows_written >= limit:
-                    connection.close()
-                    return rows_written, {"database_exists": True, "metric_tables": len(tables)}
-    connection.close()
-    return rows_written, {"database_exists": True, "metric_tables": len(tables)}
+        rows_written = 0
+        with output.open("a", newline="", encoding="utf-8") as handle:
+            writer = csv.DictWriter(handle, fieldnames=RESOURCE_COLUMNS)
+            for table in tables:
+                safe_table = _validated_table(table)
+                cursor = connection.execute(
+                    f'SELECT timestamp,workload_tag,cpu_pct,cpu_delta,cpu_rolling_mean,'  # noqa: S608
+                    f'cpu_rolling_std,cpu_per_core_pct,ram_pct,ram_used_mb,ram_available_mb,'
+                    f'disk_pct,disk_free_gb,disk_total_gb,bandwidth_kbps,packet_rate_pps,'
+                    f'gpu_util_pct,gpu_mem_pct,gpu_temp_c,cpu_package_temp_c '
+                    f'FROM "{safe_table}" ORDER BY timestamp_ns ASC'
+                )
+                for sequence_index, row in enumerate(cursor):
+                    workload = _clean_label(row[1]).lower()
+                    if not workload:
+                        workload = "idle"
+                    record = {
+                        "timestamp": row[0],
+                        "source": "aurora_local",
+                        "source_label": workload,
+                        "task": "workload_classification",
+                        "source_file": table,
+                        "run_id": table,
+                        "sequence_index": sequence_index,
+                        "label": f"workload_{workload}" if workload in {"idle", "gaming", "compile", "browsing", "stress"} else "workload_unknown",
+                        "label_family": workload,
+                        "cpu_pct": row[2],
+                        "ram_pct": row[7],
+                        "ram_used_gb": None if row[8] is None else row[8] / 1024.0,
+                        "disk_pct": row[10],
+                        "network_kbps": row[13],
+                        "packet_rate_pps": row[14],
+                        "gpu_util_pct": row[15],
+                        "gpu_mem_pct": row[16],
+                        "gpu_temp_c": row[17],
+                    }
+                    writer.writerow(record)
+                    rows_written += 1
+                    if limit is not None and rows_written >= limit:
+                        return rows_written, {"database_exists": True, "metric_tables": len(tables)}
+        return rows_written, {"database_exists": True, "metric_tables": len(tables)}
+    finally:
+        connection.close()
 
 
 def main(argv: list[str] | None = None) -> int:

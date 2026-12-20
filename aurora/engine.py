@@ -1,0 +1,438 @@
+"""Central autonomous defense engine orchestrating telemetry, ML, incidents, and response."""
+
+from __future__ import annotations
+
+import logging
+import queue
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Optional
+
+from Core.alerts import Alert
+from Core.schema_v2 import SystemSnapshotV2
+from Data.storage import MetricsDB
+from aurora.detect.ml_detector import MLDetectionEngine, MLTickResult
+from aurora.detect.network_analyzer import NetworkBehaviorAnalyzer
+from aurora.detect.process_analyzer import ProcessBehaviorAnalyzer
+from aurora.detect.signals import DetectionSignal
+from aurora.health import ComponentHealth, HealthTracker, get_health_registry
+from aurora.incidents import Incident, IncidentManager
+from aurora.ml.features import extract_feature_vector
+from aurora.ml.registry import ModelRegistry
+from aurora.response.engine import ResponseEngine
+from aurora.response.policy import OperatingMode
+from aurora.telemetry.network_tracker import ConnectionRecord, NetworkEvent, NetworkTracker
+from aurora.telemetry.process_tracker import ProcessLifecycleEvent, ProcessRecord, ProcessTracker
+from aurora.workload.classifier import WorkloadAssessment, WorkloadEngine
+from aurora.workload.profiles import WorkloadProfileStore
+from config import (
+    AUDIT_LOG_PATH,
+    AUTONOMY_CONFIG_PATH,
+    EMERGENCY_DISABLE_FILE,
+    MODELS_DIR,
+    PROFILES_PATH,
+    QUARANTINE_DIR,
+)
+
+LOGGER = logging.getLogger(__name__)
+
+
+@dataclass
+class DefenseStateSnapshot:
+    """Thread-safe summary exposed to the Textual UI and CLI status commands."""
+
+    mode: OperatingMode
+    emergency_disabled: bool
+    workload: str
+    workload_confidence: float
+    workload_source: str
+    behavioral_status: str  # "normal" | "elevated" | "anomalous" | "learning"
+    ml_status: dict[str, Any] = field(default_factory=dict)
+    baseline_summary: dict[str, Any] = field(default_factory=dict)
+    health_summary: dict[str, dict[str, Any]] = field(default_factory=dict)
+    overall_health: str = "starting"
+    queue_depth: int = 0
+    dropped_events: int = 0
+    latest_inference_ms: float = 0.0
+    latest_combined_score: float = 0.0
+    active_processes_count: int = 0
+    external_connections_count: int = 0
+    recent_transitions: list[dict[str, Any]] = field(default_factory=list)
+
+
+def alert_to_signal(alert: Alert, *, workload: str) -> Optional[DetectionSignal]:
+    """Convert a Module B file or Event Log alert into a correlatable DetectionSignal."""
+    if alert.module == "aurora_defender":
+        return None  # Do not re-ingest our own mirrored alerts
+    sig_data = dict(alert.signals or {})
+    if "channel" in sig_data and "event_id" in sig_data:
+        event_id = int(sig_data["event_id"])
+        return DetectionSignal(
+            source="event_log",
+            rule_id=f"eventlog_{sig_data['channel'].lower()}_{event_id}",
+            title=alert.title,
+            description=f"Windows Event Log {sig_data['channel']} Event ID {event_id}: {alert.title}",
+            severity=alert.severity,
+            confidence=0.92 if alert.severity == "critical" else 0.70,
+            workload=workload,
+            event_id=event_id,
+            evidence=sig_data,
+        )
+
+    file_path = sig_data.get("path")
+    is_exec = bool(sig_data.get("executable"))
+    is_startup = bool(sig_data.get("startup_path"))
+    is_critical = bool(sig_data.get("critical_path"))
+    if alert.severity == "info" and not (is_exec or is_startup or is_critical):
+        return None  # Ordinary info file bursts remain in alerts without escalating to incidents
+
+    conf = 0.72 if (is_startup or is_critical) else (0.62 if is_exec else 0.45)
+    return DetectionSignal(
+        source="file_monitor",
+        rule_id=(
+            "file_startup_or_critical"
+            if (is_startup or is_critical)
+            else ("file_executable_change" if is_exec else "file_watched_change")
+        ),
+        title=alert.title,
+        description=f"File monitor event on {file_path or 'watched path'} during {workload}.",
+        severity=alert.severity,
+        confidence=conf,
+        workload=workload,
+        file_path=str(file_path) if file_path else None,
+        evidence=sig_data,
+    )
+
+
+class DefenseEngine:
+    """Async, bounded-queue coordinator for workload-aware ML detection and response."""
+
+    def __init__(
+        self,
+        storage: MetricsDB,
+        *,
+        mode: OperatingMode = "OBSERVE",
+        models_dir: str | Path = MODELS_DIR,
+        profiles_path: str | Path = PROFILES_PATH,
+        quarantine_dir: str | Path = QUARANTINE_DIR,
+        audit_log_path: str | Path = AUDIT_LOG_PATH,
+        mode_config_path: str | Path = AUTONOMY_CONFIG_PATH,
+        emergency_disable_path: str | Path = EMERGENCY_DISABLE_FILE,
+        process_tracker: Optional[ProcessTracker] = None,
+        network_tracker: Optional[NetworkTracker] = None,
+        queue_maxsize: int = 256,
+        poll_subsystems_every_n_ticks: int = 3,
+    ) -> None:
+        self.storage = storage
+        self.registry = ModelRegistry(models_dir)
+        self.profiles = WorkloadProfileStore(profiles_path)
+        self.ml = MLDetectionEngine(registry=self.registry, profiles=self.profiles)
+        self.workload_engine = WorkloadEngine(ml_model=self.ml.workload_model)
+        self.process_tracker = process_tracker or ProcessTracker()
+        self.network_tracker = network_tracker or NetworkTracker()
+        self.process_analyzer = ProcessBehaviorAnalyzer()
+        self.network_analyzer = NetworkBehaviorAnalyzer()
+        self.incidents = IncidentManager(storage)
+        self.response = ResponseEngine(
+            storage=storage,
+            incidents=self.incidents,
+            mode=mode,
+            mode_config_path=mode_config_path,
+            emergency_disable_path=emergency_disable_path,
+            quarantine_dir=quarantine_dir,
+            audit_log_path=audit_log_path,
+        )
+
+        self._poll_every = max(1, poll_subsystems_every_n_ticks)
+        self._queue: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=max(16, queue_maxsize))
+        self._stop = threading.Event()
+        self._worker: Optional[threading.Thread] = None
+        self._state_lock = threading.Lock()
+        self._dropped_events = 0
+        self._tick_count = 0
+        self._last_profile_save = time.monotonic()
+        self._last_processes: list[ProcessRecord] = []
+        self._last_connections: list[ConnectionRecord] = []
+        self._last_workload = WorkloadAssessment(label="unknown", confidence=0.0, source="heuristic")
+        self._last_ml: Optional[MLTickResult] = None
+        self._behavioral_status = "learning"
+        self._health = HealthTracker("defense_engine")
+        get_health_registry().register(self._health)
+
+    @property
+    def is_active(self) -> bool:
+        return self._worker is not None and self._worker.is_alive()
+
+    @property
+    def dropped_events(self) -> int:
+        return self._dropped_events
+
+    @property
+    def health(self) -> ComponentHealth:
+        snap = self._health.snapshot()
+        snap.details["queue_depth"] = self._queue.qsize()
+        snap.details["dropped_events"] = self._dropped_events
+        return snap
+
+    def submit_snapshot(self, snapshot: SystemSnapshotV2) -> bool:
+        """Non-blocking submission from collector_v2 thread."""
+        return self._enqueue(("snapshot", snapshot))
+
+    def submit_alert(self, alert: Alert) -> bool:
+        """Non-blocking submission from FileMonitor / EventLog worker."""
+        return self._enqueue(("alert", alert))
+
+    def _enqueue(self, item: tuple[str, Any]) -> bool:
+        try:
+            self._queue.put_nowait(item)
+            return True
+        except queue.Full:
+            self._dropped_events += 1
+            self._health.record_degraded(
+                "Defense engine queue full; dropping event",
+                recoverable=True,
+                dropped_events=self._dropped_events,
+            )
+            return False
+
+    def start(self) -> None:
+        if self.is_active:
+            return
+        self._stop.clear()
+        self._health.mark_starting(mode=self.response.mode)
+        self._worker = threading.Thread(target=self._run_loop, name="aurora-defense-engine", daemon=True)
+        self._worker.start()
+
+    def stop(self, timeout: float = 5.0) -> None:
+        self._stop.set()
+        if self._worker is not None:
+            self._worker.join(timeout=timeout)
+            self._worker = None
+        try:
+            self.profiles.save()
+        except Exception as exc:
+            LOGGER.warning("Failed to save workload profiles on shutdown: %s", exc)
+        self._health.mark_stopped()
+
+    def reload_models(self) -> dict[str, str]:
+        loaded = self.ml.reload_models()
+        self.workload_engine.set_ml_model(self.ml.workload_model)
+        return loaded
+
+    def _run_loop(self) -> None:
+        try:
+            while not self._stop.is_set() or not self._queue.empty():
+                try:
+                    kind, payload = self._queue.get(timeout=0.2)
+                except queue.Empty:
+                    if not self._stop.is_set():
+                        self.response.expire_timed_actions()
+                    continue
+                try:
+                    if kind == "snapshot":
+                        self.process_snapshot(payload)
+                    elif kind == "alert":
+                        self.process_alert(payload)
+                except Exception as exc:
+                    LOGGER.exception("DefenseEngine failed processing %s event", kind)
+                    self._health.record_error(exc, recoverable=True)
+        finally:
+            try:
+                self.profiles.save()
+            except Exception as exc:
+                LOGGER.warning("Could not persist workload profiles: %s", exc)
+            try:
+                self.storage.flush()
+                self.storage.close()
+            except Exception as exc:
+                LOGGER.warning("Could not close DefenseEngine thread connection: %s", exc)
+
+    def process_snapshot(self, snapshot: SystemSnapshotV2) -> list[Incident]:
+        """Synchronous single-tick pipeline (used by worker thread and deterministic tests)."""
+        self._tick_count += 1
+        proc_events: list[ProcessLifecycleEvent] = []
+        net_events: list[NetworkEvent] = []
+
+        if self._tick_count == 1 or (self._tick_count % self._poll_every == 0):
+            self._last_processes, proc_events = self.process_tracker.poll()
+            pid_names = {p.pid: p.name for p in self._last_processes}
+            self._last_connections, net_events = self.network_tracker.poll(pid_names=pid_names)
+
+        processes = self._last_processes
+        connections = self._last_connections
+        ext_conns = sum(1 for c in connections if c.is_outbound_external)
+        proc_count = len(processes) if processes else len(snapshot.top_cpu_processes)
+
+        vec = extract_feature_vector(
+            snapshot,
+            process_count=proc_count,
+            external_conn_count=ext_conns,
+        )
+
+        # 1. Workload classification
+        wl = self.workload_engine.classify(
+            snapshot,
+            processes=processes,
+            connections=connections,
+            feature_vector=vec.tolist(),
+        )
+
+        # 2. Contextual ML + baseline + temporal evaluation
+        ml_res = self.ml.evaluate(
+            snapshot,
+            workload=wl.label,
+            processes=processes,
+            connections=connections,
+            feature_vector=vec,
+        )
+
+        # 3. Process & network behavioral analyzers
+        signals: list[DetectionSignal] = list(ml_res.signals)
+        signals.extend(
+            self.process_analyzer.analyze(
+                active_processes=processes,
+                lifecycle_events=proc_events,
+                workload=wl.label,
+                unfamiliar_process_names=ml_res.baseline_deviation.unfamiliar_processes,
+            )
+        )
+        signals.extend(
+            self.network_analyzer.analyze(
+                active_connections=connections,
+                network_events=net_events,
+                processes_by_pid={p.pid: p for p in processes},
+                workload=wl.label,
+            )
+        )
+
+        # 4. Temporal repetition & multi-stage kill-chain sequences
+        if signals:
+            signals.extend(self.ml.temporal.observe_signals(signals, workload=wl.label))
+
+        # 5. Trusted-baseline update (NEVER learn from suspicious ticks!)
+        has_suspicious_signal = any(s.severity in {"warning", "critical"} for s in signals) or ml_res.is_anomalous
+        self.profiles.update(
+            wl.label,
+            {
+                "cpu_pct": snapshot.cpu_pct,
+                "ram_pct": snapshot.ram_pct,
+                "disk_pct": snapshot.disk_pct,
+                "bandwidth_kbps": snapshot.bandwidth_kbps,
+                "packet_rate_pps": snapshot.packet_rate_pps,
+                "gpu_util_pct": snapshot.gpu_util_pct,
+                "process_count": float(proc_count),
+                "external_connections": float(ext_conns),
+            },
+            process_names=[p.name for p in processes if p.cpu_percent >= 1.0][:20],
+            confidence=wl.confidence,
+            trusted=not has_suspicious_signal,
+        )
+
+        # Periodically persist learned profiles every 60 seconds
+        if time.monotonic() - self._last_profile_save >= 60.0:
+            self.profiles.save()
+            self._last_profile_save = time.monotonic()
+
+        # 6. Incident correlation & autonomous/assisted response
+        incidents: list[Incident] = []
+        if signals:
+            wl_ctx = {
+                "label": wl.label,
+                "confidence": round(wl.confidence, 3),
+                "source": wl.source,
+                "violated_metrics": ml_res.baseline_deviation.violated_metrics,
+            }
+            ev_snap = {
+                "captured_at": snapshot.timestamp,
+                "cpu_pct": snapshot.cpu_pct,
+                "ram_pct": snapshot.ram_pct,
+                "bandwidth_kbps": snapshot.bandwidth_kbps,
+                "gpu_util_pct": snapshot.gpu_util_pct,
+                "workload": wl.to_dict(),
+                "active_process_count": proc_count,
+                "external_connections": ext_conns,
+            }
+            incidents = self.incidents.ingest_signals(
+                signals,
+                workload_context=wl_ctx,
+                evidence_snapshot=ev_snap,
+            )
+            for inc in incidents:
+                self.response.handle_incident(inc)
+
+        # 7. TTL expiry check for temporary network blocks
+        self.response.expire_timed_actions()
+
+        # 8. Update observable status for UI
+        if has_suspicious_signal:
+            status = "anomalous"
+        elif not ml_res.baseline_deviation.is_mature and ml_res.ml_score is None:
+            status = "learning"
+        elif ml_res.combined_score >= 0.45:
+            status = "elevated"
+        else:
+            status = "normal"
+
+        with self._state_lock:
+            self._last_workload = wl
+            self._last_ml = ml_res
+            self._behavioral_status = status
+
+        self._health.record_success(
+            ticks=self._tick_count,
+            workload=wl.label,
+            behavioral_status=status,
+            inference_ms=round(ml_res.inference_latency_ms, 2),
+        )
+        return incidents
+
+    def process_alert(self, alert: Alert) -> list[Incident]:
+        """Ingest a Module B file or Event Log alert into temporal + incident correlation."""
+        with self._state_lock:
+            wl = self._last_workload
+        sig = alert_to_signal(alert, workload=wl.label)
+        if sig is None:
+            return []
+        signals = [sig]
+        signals.extend(self.ml.temporal.observe_signals(signals, workload=wl.label))
+        incidents = self.incidents.ingest_signals(
+            signals,
+            workload_context={"label": wl.label, "confidence": round(wl.confidence, 3), "source": wl.source},
+            evidence_snapshot={"alert": alert.to_dict()},
+        )
+        for inc in incidents:
+            self.response.handle_incident(inc)
+        return incidents
+
+    def state_snapshot(self) -> DefenseStateSnapshot:
+        """Return a consistent, lock-protected snapshot for the UI and CLI."""
+        with self._state_lock:
+            wl = self._last_workload
+            ml = self._last_ml
+            beh = self._behavioral_status
+            proc_cnt = len(self._last_processes)
+            ext_cnt = sum(1 for c in self._last_connections if c.is_outbound_external)
+
+        reg = get_health_registry()
+        health_map = {k: v.to_dict() for k, v in reg.snapshot_all().items()}
+        return DefenseStateSnapshot(
+            mode=self.response.mode,
+            emergency_disabled=self.response.emergency_disabled,
+            workload=wl.label,
+            workload_confidence=wl.confidence,
+            workload_source=wl.source,
+            behavioral_status=beh,
+            ml_status=self.ml.status_summary(),
+            baseline_summary=self.profiles.summary(),
+            health_summary=health_map,
+            overall_health=reg.overall_state(),
+            queue_depth=self._queue.qsize(),
+            dropped_events=self._dropped_events,
+            latest_inference_ms=ml.inference_latency_ms if ml else 0.0,
+            latest_combined_score=ml.combined_score if ml else 0.0,
+            active_processes_count=proc_cnt,
+            external_connections_count=ext_cnt,
+            recent_transitions=[t.to_dict() for t in self.workload_engine.transitions[-8:]],
+        )

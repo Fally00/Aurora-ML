@@ -11,7 +11,6 @@ Run: python -m Data.verify_nvml
 from __future__ import annotations
 
 import sys
-from typing import Optional
 
 
 def verify_nvml() -> bool:
@@ -165,33 +164,29 @@ def verify_nvml() -> bool:
         except Exception as e:
             print(f"Fan Speed: ERROR - {e}")
 
-        # Throttle Reasons
+        # Throttle reasons (supports both legacy UPPER_SNAKE and nvidia-ml-py camelCase)
         try:
             throttle = nvml.nvmlDeviceGetCurrentClocksThrottleReasons(handle)
-            reasons = []
-            reason_map = {
-                nvml.NVML_CLOCKS_THROTTLE_REASON_GPU_IDLE: "GPU Idle",
-                nvml.NVML_CLOCKS_THROTTLE_REASON_APPLICATIONS_CLOCKS_SETTING: "Applications Clocks Setting",
-                nvml.NVML_CLOCKS_THROTTLE_REASON_SW_POWER_CAP: "SW Power Cap",
-                nvml.NVML_CLOCKS_THROTTLE_REASON_HW_POWER_CAP: "HW Power Cap",
-                nvml.NVML_CLOCKS_THROTTLE_REASON_SW_THERMAL: "SW Thermal",
-                nvml.NVML_CLOCKS_THROTTLE_REASON_HW_THERMAL: "HW Thermal",
-                nvml.NVML_CLOCKS_THROTTLE_REASON_HW_POWER_BRAKE: "HW Power Brake",
-                nvml.NVML_CLOCKS_THROTTLE_REASON_SYNC_BOOST: "Sync Boost",
-            }
-            for bit, name in reason_map.items():
-                if throttle & bit:
-                    reasons.append(name)
-            if reasons:
-                print(f"Throttle Reasons: {', '.join(reasons)}")
-            else:
-                print("Throttle Reasons: None")
+            reason_flags = (
+                ("GPU Idle", "NVML_CLOCKS_THROTTLE_REASON_GPU_IDLE", "nvmlClocksThrottleReasonGpuIdle"),
+                ("Applications Clocks Setting", "NVML_CLOCKS_THROTTLE_REASON_APPLICATIONS_CLOCKS_SETTING", "nvmlClocksThrottleReasonApplicationsClocksSetting"),
+                ("SW Power Cap", "NVML_CLOCKS_THROTTLE_REASON_SW_POWER_CAP", "nvmlClocksThrottleReasonSwPowerCap"),
+                ("HW Power Cap", "NVML_CLOCKS_THROTTLE_REASON_HW_POWER_CAP", "nvmlClocksThrottleReasonHwSlowdown"),
+                ("SW Thermal", "NVML_CLOCKS_THROTTLE_REASON_SW_THERMAL", "nvmlClocksThrottleReasonSwThermalSlowdown"),
+                ("HW Thermal", "NVML_CLOCKS_THROTTLE_REASON_HW_THERMAL", "nvmlClocksThrottleReasonHwThermalSlowdown"),
+                ("HW Power Brake", "NVML_CLOCKS_THROTTLE_REASON_HW_POWER_BRAKE", "nvmlClocksThrottleReasonHwPowerBrakeSlowdown"),
+                ("Sync Boost", "NVML_CLOCKS_THROTTLE_REASON_SYNC_BOOST", "nvmlClocksThrottleReasonSyncBoost"),
+            )
+            reasons = [
+                label for label, upper, camel in reason_flags
+                if (mask := getattr(nvml, upper, getattr(nvml, camel, 0))) and (throttle & mask)
+            ]
+            print(f"Throttle Reasons: {', '.join(reasons) if reasons else 'None'}")
         except Exception as e:
             print(f"Throttle Reasons: ERROR - {e}")
 
         # ECC Mode
         try:
-            ecc_mode = nvml.nvmlDeviceGetEccMode(handle)
             ecc_enabled = nvml.nvmlDeviceGetEccMode(handle)
             print(f"ECC Mode: {'Enabled' if ecc_enabled else 'Disabled'}")
         except Exception as e:
@@ -242,13 +237,6 @@ def verify_nvml() -> bool:
             print(f"PCI Sub System ID: {pci.subSystemId:04x}")
         except Exception as e:
             print(f"PCI Info: ERROR - {e}")
-
-        # Compute Capability
-        try:
-            # NVML doesn't directly expose compute capability, but we can infer from architecture
-            pass
-        except Exception as e:
-            print(f"Compute Capability: ERROR - {e}")
 
     print(f"\n{'='*60}")
     print("NVML Verification Complete")

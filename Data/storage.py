@@ -1,9 +1,22 @@
 """
 Aurora-ML SQLite Storage Layer (WAL mode, daily rotation, schema versioning).
+
+Connection ownership rules
+--------------------------
+* A ``MetricsDB`` object is shared between threads, but every SQLite
+  connection belongs to exactly one thread (``threading.local``).
+* A worker thread closes *its own* connection with ``close()`` (or by using
+  ``with db.thread_connection():``) before it exits.
+* The runtime that created the ``MetricsDB`` calls ``close_all()`` once, after
+  every worker thread has been joined. ``close_all()`` closes any connection a
+  thread forgot to close, checkpoints the WAL, and marks the object closed;
+  further use raises ``StorageClosedError`` instead of silently reopening.
 """
 
 from __future__ import annotations
 
+import contextlib
+import logging
 import re
 import json
 import sqlite3
@@ -27,6 +40,42 @@ from Core.schema_v2 import (
     daily_table_name,
 )
 from Core.alerts import Alert
+
+
+LOGGER = logging.getLogger(__name__)
+_TABLE_RE = re.compile(r"metrics_\d{8}")
+
+
+class StorageClosedError(RuntimeError):
+    """Raised when a closed MetricsDB is used again."""
+
+
+def _validated_table(name: str) -> str:
+    """Return ``name`` if it is a date-derived metrics table identifier.
+
+    Every SQL statement that interpolates a table name must go through this
+    helper; values are always bound as parameters.
+    """
+    if not isinstance(name, str) or not _TABLE_RE.fullmatch(name):
+        raise ValueError(f"Invalid metrics table identifier: {name!r}")
+    try:
+        datetime.strptime(name.removeprefix("metrics_"), "%Y%m%d")
+    except ValueError as exc:
+        raise ValueError(f"Invalid metrics table date: {name!r}") from exc
+    return name
+
+
+def list_metric_tables(conn: sqlite3.Connection) -> list[str]:
+    """Return validated daily metric table names present in ``conn``."""
+    tables = []
+    for (name,) in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name GLOB 'metrics_[0-9]*'"
+    ):
+        try:
+            tables.append(_validated_table(name))
+        except ValueError:
+            continue
+    return sorted(tables)
 
 
 ALERT_SCHEMA_SQL = """
@@ -68,6 +117,10 @@ class MetricsDB:
         self.db_path = db_path
         self._local = threading.local()
         self._table_lock = threading.Lock()
+        self._registry_lock = threading.Lock()
+        # thread ident -> connection owned by that thread
+        self._connections: dict[int, sqlite3.Connection] = {}
+        self._closed = False
         self._current_day: Optional[str] = None
         self._ensure_db_dir()
         self._init_db()
@@ -75,16 +128,44 @@ class MetricsDB:
     def _ensure_db_dir(self) -> None:
         Path(self.db_path).expanduser().resolve().parent.mkdir(parents=True, exist_ok=True)
 
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    @property
+    def open_connection_count(self) -> int:
+        with self._registry_lock:
+            return len(self._connections)
+
     def _get_conn(self) -> sqlite3.Connection:
-        """Get thread-local connection."""
-        if not hasattr(self._local, "conn") or self._local.conn is None:
+        """Get (or lazily open) the calling thread's own connection."""
+        if self._closed:
+            raise StorageClosedError(f"MetricsDB({self.db_path}) has been closed")
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
             conn = sqlite3.connect(self.db_path, check_same_thread=False)
             conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute("PRAGMA synchronous=NORMAL;")
             conn.execute("PRAGMA busy_timeout=5000;")
             conn.row_factory = sqlite3.Row
             self._local.conn = conn
-        return self._local.conn
+            with self._registry_lock:
+                self._connections[threading.get_ident()] = conn
+        return conn
+
+    def connection(self) -> sqlite3.Connection:
+        """Public accessor for the calling thread's connection (used by sibling stores)."""
+        return self._get_conn()
+
+    @contextlib.contextmanager
+    def thread_connection(self) -> Iterator[sqlite3.Connection]:
+        """Scope a worker thread's connection: commit and close it on exit."""
+        conn = self._get_conn()
+        try:
+            yield conn
+        finally:
+            self.flush()
+            self.close()
 
     def _init_db(self) -> None:
         """Initialize migration metadata; daily metric tables are created on demand."""
@@ -107,7 +188,7 @@ class MetricsDB:
     def _get_today_table(self) -> str:
         """Get today's daily table name, creating it if needed."""
         today = date.today().isoformat()
-        table = daily_table_name(today)
+        table = _validated_table(daily_table_name(today))
         with self._table_lock:
             if self._current_day != today:
                 conn = self._get_conn()
@@ -167,7 +248,7 @@ class MetricsDB:
                     PRIMARY KEY (timestamp_ns, machine_id)
                     );
                 """)
-                conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_timestamp ON {table}(timestamp);")
+                conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_timestamp ON {table}(timestamp);")  # noqa: E501 - table validated
                 conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_machine ON {table}(machine_id);")
                 conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_workload ON {table}(workload_tag);")
                 conn.commit()
@@ -176,7 +257,7 @@ class MetricsDB:
 
     def insert(self, snapshot: SystemSnapshotV2) -> None:
         """Insert a snapshot into today's daily table."""
-        table = self._get_today_table()
+        table = _validated_table(self._get_today_table())
         row = snapshot.to_sqlite_row()
         values = [row[col] for col in INSERT_COLUMNS]
         conn = self._get_conn()
@@ -187,7 +268,7 @@ class MetricsDB:
         """Insert multiple snapshots in a single transaction."""
         if not snapshots:
             return
-        table = self._get_today_table()
+        table = _validated_table(self._get_today_table())
         # Use table-specific INSERT
         sql = INSERT_SQL.format(table=table)
         conn = self._get_conn()
@@ -220,21 +301,15 @@ class MetricsDB:
             conditions.append("workload_tag = ?")
             params.append(workload_tag)
 
-        tables = [
-            row[0]
-            for row in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name GLOB 'metrics_[0-9]*'"
-            )
-            if re.fullmatch(r"metrics_\d{8}", row[0])
-        ]
+        tables = list_metric_tables(conn)
         if not tables or limit <= 0:
             return []
 
         where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
         union = " UNION ALL ".join(
-            f'SELECT * FROM "{table}" {where}' for table in tables
+            f'SELECT * FROM "{_validated_table(table)}" {where}' for table in tables  # noqa: S608
         )
-        sql = f"SELECT * FROM ({union}) ORDER BY timestamp_ns DESC LIMIT ?"
+        sql = f"SELECT * FROM ({union}) ORDER BY timestamp_ns DESC LIMIT ?"  # noqa: S608
         rows = conn.execute(sql, params * len(tables) + [limit]).fetchall()
         return [SystemSnapshotV2.from_sqlite_row(dict(r)) for r in rows]
 
@@ -245,10 +320,10 @@ class MetricsDB:
 
     def count_today(self, machine_id: str = MACHINE_ID) -> int:
         """Count rows in today's table for a machine."""
-        table = self._get_today_table()
+        table = _validated_table(self._get_today_table())
         conn = self._get_conn()
         row = conn.execute(
-            f"SELECT COUNT(*) FROM {table} WHERE machine_id = ?",
+            f'SELECT COUNT(*) FROM "{table}" WHERE machine_id = ?',  # noqa: S608
             (machine_id,),
         ).fetchone()
         return row[0] if row else 0
@@ -312,7 +387,8 @@ class MetricsDB:
             )
             conn.commit()
             return alert
-        except Exception:
+        except BaseException:
+            # Roll back on any failure (including interrupts) and propagate.
             conn.rollback()
             raise
 
@@ -320,10 +396,14 @@ class MetricsDB:
         """Read recent alerts in reverse chronological order."""
         if limit <= 0:
             return []
-        where = "" if include_dismissed else "WHERE dismissed = 0"
-        rows = self._get_conn().execute(
-            f"SELECT * FROM alerts {where} ORDER BY timestamp DESC LIMIT ?", (limit,)
-        ).fetchall()
+        if include_dismissed:
+            rows = self._get_conn().execute(
+                "SELECT * FROM alerts ORDER BY timestamp DESC LIMIT ?", (limit,)
+            ).fetchall()
+        else:
+            rows = self._get_conn().execute(
+                "SELECT * FROM alerts WHERE dismissed = 0 ORDER BY timestamp DESC LIMIT ?", (limit,)
+            ).fetchall()
         return [
             Alert(
                 id=row["id"], timestamp=row["timestamp"], module=row["module"],
@@ -369,7 +449,7 @@ class MetricsDB:
              event_kind, sha256, file_size, error),
         )
         self._get_conn().commit()
-        return int(cursor.lastrowid)
+        return int(cursor.lastrowid or 0)
 
     def get_file_observations(self, limit: int = 500) -> list[dict]:
         """Return recent file hashes for audit and evaluation tools."""
@@ -382,29 +462,77 @@ class MetricsDB:
         """Drop daily tables older than RETENTION_DAYS. Returns number of tables dropped."""
         cutoff = date.fromordinal(date.today().toordinal() - RETENTION_DAYS)
         conn = self._get_conn()
-        tables = conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'metrics_%'"
-        ).fetchall()
         dropped = 0
-        for (table,) in tables:
-            try:
-                if not re.fullmatch(r"metrics_\d{8}", table):
-                    continue
-                table_date_str = table.removeprefix("metrics_")
-                table_date = date(int(table_date_str[:4]), int(table_date_str[4:6]), int(table_date_str[6:8]))
-                if table_date < cutoff:
-                    conn.execute(f"DROP TABLE {table}")
-                    dropped += 1
-            except (ValueError, IndexError):
-                continue
+        for table in list_metric_tables(conn):
+            table_date = datetime.strptime(table.removeprefix("metrics_"), "%Y%m%d").date()
+            if table_date < cutoff:
+                conn.execute(f'DROP TABLE "{_validated_table(table)}"')
+                dropped += 1
         conn.commit()
         return dropped
 
+    def metric_tables(self) -> list[str]:
+        """Validated names of the daily telemetry tables."""
+        return list_metric_tables(self._get_conn())
+
+    def count_snapshots(self) -> int:
+        """Total telemetry rows across all retained daily tables."""
+        conn = self._get_conn()
+        return sum(
+            conn.execute(f'SELECT COUNT(*) FROM "{_validated_table(t)}"').fetchone()[0]  # noqa: S608
+            for t in list_metric_tables(conn)
+        )
+
+    def count_alerts(self) -> int:
+        """Total stored alerts."""
+        row = self._get_conn().execute("SELECT COUNT(*) FROM alerts").fetchone()
+        return int(row[0]) if row else 0
+
+    def count_file_observations(self) -> int:
+        """Total stored file observations."""
+        row = self._get_conn().execute("SELECT COUNT(*) FROM file_observations").fetchone()
+        return int(row[0]) if row else 0
+
+
     def close(self) -> None:
-        """Close this thread's connection."""
-        if hasattr(self._local, "conn") and self._local.conn:
-            self._local.conn.close()
-            self._local.conn = None
+        """Close the calling thread's connection (never another thread's)."""
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
+            return
+        self._local.conn = None
+        with self._registry_lock:
+            for ident, registered in list(self._connections.items()):
+                if registered is conn:
+                    del self._connections[ident]
+        try:
+            conn.close()
+        except sqlite3.Error as exc:
+            LOGGER.warning("Error closing SQLite connection: %s", exc)
+
+    def close_all(self) -> None:
+        """Owner-only final shutdown, called after all worker threads are joined.
+
+        Closes leftover connections, checkpoints the WAL, and marks the database
+        closed so later use fails loudly instead of silently reopening.
+        """
+        if self._closed:
+            return
+        self.close()
+        with self._registry_lock:
+            leftovers = list(self._connections.items())
+            self._connections.clear()
+        for ident, conn in leftovers:
+            LOGGER.debug("Closing SQLite connection left open by thread %s", ident)
+            try:
+                conn.close()
+            except sqlite3.Error as exc:
+                LOGGER.warning("Error closing leftover SQLite connection: %s", exc)
+        try:
+            with contextlib.closing(sqlite3.connect(self.db_path)) as conn:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        except sqlite3.Error as exc:
+            LOGGER.warning("WAL checkpoint at shutdown failed: %s", exc)
+        self._closed = True
 
     def flush(self) -> None:
         """Commit pending work on this thread's connection."""
@@ -421,19 +549,23 @@ class MetricsDB:
 
 # Global instance
 _db: Optional[MetricsDB] = None
+_db_lock = threading.Lock()
 
 
 def get_db() -> MetricsDB:
-    """Get global database instance."""
+    """Get global database instance (thread-safe singleton)."""
     global _db
-    if _db is None:
-        _db = MetricsDB()
-    return _db
+    with _db_lock:
+        if _db is None or _db.closed:
+            _db = MetricsDB()
+        return _db
 
 
 def close_db() -> None:
-    """Close global database."""
+    """Close the global database and release all tracked connections."""
     global _db
-    if _db:
-        _db.close()
+    with _db_lock:
+        db = _db
         _db = None
+    if db is not None:
+        db.close_all()
