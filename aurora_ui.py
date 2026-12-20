@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shlex
 import threading
 import time
@@ -144,7 +145,7 @@ def header_text(
     hours, remainder = divmod(max(0, uptime_seconds), 3600)
     minutes, seconds = divmod(remainder, 60)
     cpu = "N/A" if collector_cpu is None else f"{collector_cpu:.1f}%"
-    rss = "N/A" if collector_rss_mb is None else f"{collector_rss_mb:.1f} MB"
+    rss = "N/A" if collector_rss_mb is None else f"{collector_rss_mb:.0f}MB"
     mode_badge = "PANIC/OBSERVE" if emergency_disabled else mode
     wl_part = (
         f"wl={workload}({int(round((workload_confidence or 0.0) * 100))}%)"
@@ -153,9 +154,9 @@ def header_text(
     )
     style = "bold red" if emergency_disabled else ("bold yellow" if mode == "AUTO" else "bold cyan")
     return Text(
-        f"AURORA  {machine_id}  MODE={mode_badge}  {wl_part}  tag={tag}  "
-        f"state={behavioral_status}  {timestamp}  up {hours}:{minutes:02d}:{seconds:02d}  "
-        f"{module_b}  ML:{ml_state}  self {cpu}/{rss}",
+        f"AURORA {machine_id} MODE={mode_badge} {wl_part} tag={tag} "
+        f"state={behavioral_status} {timestamp} up {hours}:{minutes:02d}:{seconds:02d} "
+        f"{module_b} ML:{ml_state} self:{cpu}/{rss}",
         style=style,
         no_wrap=True,
         overflow="ellipsis",
@@ -169,23 +170,24 @@ def defense_summary_text(
     open_incidents: int = 0,
     pending_actions: int = 0,
 ) -> Text:
-    """Render operational defense, workload, ML, and incident status card."""
+    """Render compact 2-line operational defense, workload, ML, and incident card."""
     if defense_state is None:
-        return Text(f"Processes: {process_count}\nMode: OBSERVE | ML: baseline-only", style="dim")
+        return Text(f"DEFENSE OBSERVE  Procs: {process_count}\nML: baseline-only  Inc: 0", style="dim")
     mode = "PANIC/OBSERVE" if defense_state.emergency_disabled else defense_state.mode
     ml_state = defense_state.ml_status.get("state", "baseline-only")
     models_cnt = len(defense_state.ml_status.get("anomaly_models", {}))
     if defense_state.ml_status.get("workload_model"):
         models_cnt += 1
     wl_conf = int(round(defense_state.workload_confidence * 100))
-    return Text(
-        f"DEFENSE {mode} ({defense_state.overall_health})  State: {defense_state.behavioral_status}\n"
-        f"Workload: {defense_state.workload} ({wl_conf}% {defense_state.workload_source})  "
-        f"ML: {ml_state} ({models_cnt} models, {defense_state.latest_inference_ms:.1f}ms)\n"
-        f"Incidents: {open_incidents}  Pending: {pending_actions}  "
-        f"Procs: {defense_state.active_processes_count or process_count}  ExtNet: {defense_state.external_connections_count}",
-        no_wrap=True,
-        overflow="ellipsis",
+    mode_style = "bold red" if defense_state.emergency_disabled else ("bold yellow" if mode == "AUTO" else "bold green")
+    state_style = "bold red" if defense_state.behavioral_status == "anomalous" else "cyan"
+    return Text.assemble(
+        (f"DEFENSE {mode}", mode_style),
+        (f" ({defense_state.overall_health}) ", "dim"),
+        (f"{defense_state.behavioral_status}\n", state_style),
+        (f"ML:{ml_state}({models_cnt},{defense_state.latest_inference_ms:.1f}ms) ", "bold"),
+        (f"WL:{defense_state.workload}({wl_conf}%) ", "cyan"),
+        (f"Incidents: {open_incidents} Pend:{pending_actions}", "yellow" if (open_incidents or pending_actions) else "dim"),
     )
 
 
@@ -257,10 +259,34 @@ def network_text(snapshot: Optional[SystemSnapshotV2], history: Sequence[SystemS
     if snapshot is None:
         return Text("NET  N/A", style="dim")
     return Text.assemble(
-        (f"NET {snapshot.bandwidth_kbps:.1f} kbps  ", "bold"),
-        sparkline([sample.bandwidth_kbps for sample in history], 24),
+        (f"NET {snapshot.bandwidth_kbps:.1f} kbps ", "bold"),
+        sparkline([sample.bandwidth_kbps for sample in history], 14),
         (f"\n{snapshot.packet_rate_pps:.1f} packets/s", "dim"),
     )
+
+
+def format_alert_time(timestamp: str) -> str:
+    """Extract clean HH:MM:SS from ISO-8601 (with ms/tz) or space-separated timestamps."""
+    text = (timestamp or "").strip()
+    if not text:
+        return "--:--:--"
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return dt.astimezone().strftime("%H:%M:%S") if dt.tzinfo is not None else dt.strftime("%H:%M:%S")
+    except ValueError:
+        if "T" in text:
+            return text.split("T", 1)[1][:8]
+        return text[-8:]
+
+
+def format_alert_title(alert: Alert, width: int = 52) -> str:
+    """Include short target filename when present so file alerts are immediately clear."""
+    path = alert.signals.get("path") if isinstance(alert.signals, dict) else None
+    if path:
+        name = os.path.basename(str(path))
+        if name and name not in alert.title:
+            return ellipsize(f"{alert.title}: {name}", width)
+    return ellipsize(alert.title, width)
 
 
 def process_rows(
@@ -343,6 +369,7 @@ class AuroraApp(App[None]):
         Binding("d", "dismiss_alert", "Dismiss", show=False),
         Binding("p", "toggle_pause", "Pause", show=False),
         Binding("i", "inspect_latest_incident", "Inspect", show=False),
+        Binding("c", "toggle_console", "Console", show=False),
         Binding("x", "emergency_panic", "Panic", show=False),
         Binding("escape", "cancel_command", "Cancel", show=False),
     ]
@@ -368,6 +395,7 @@ class AuroraApp(App[None]):
         self.collector_failed = collector_failed
         self.started_at = time.monotonic()
         self.paused = False
+        self.console_expanded = False
         self.severity_filter = "all"
         self.alert_limit = 500
         self.latest: Optional[SystemSnapshotV2] = None
@@ -375,6 +403,8 @@ class AuroraApp(App[None]):
         self.alerts: list[Alert] = []
         self.visible_alerts: list[Alert] = []
         self.incidents: list[Incident] = []
+        self._cmd_history: list[str] = []
+        self._cmd_hist_idx: int = -1
 
     def compose(self) -> ComposeResult:
         yield Static("Aurora - waiting for telemetry", id="header")
@@ -397,10 +427,13 @@ class AuroraApp(App[None]):
                 alert_table: DataTable[Text] = DataTable(id="alerts", cursor_type="row", zebra_stripes=True)
                 alert_table.add_columns("Time", "Severity", "Alert")
                 yield alert_table
-        console = RichLog(id="console", wrap=False, max_lines=500)
-        console.border_title = "CONSOLE"
+        console = RichLog(id="console", wrap=True, highlight=False, markup=False, max_lines=500)
+        console.border_title = "CONSOLE [c: expand | : or / for commands]"
         yield console
-        yield Input(placeholder="Type : or / for commands; try help", id="command")
+        yield Input(
+            placeholder=": or / commands (help) | q Quit  p Pause  i Inspect  n Normal  d Dismiss  c Console  x Panic",
+            id="command",
+        )
 
     def on_mount(self) -> None:
         self.query_one("#command", Input).blur()
@@ -414,38 +447,80 @@ class AuroraApp(App[None]):
     def _apply_responsive_layout(self, height: int) -> None:
         if not self.is_running:
             return
-        compact = height < 34
-        sizes: dict[str, int | str] = (
-            {
+        # 3 responsive tiers: tiny (<=24), standard Windows Terminal (25..35), tall (>=36)
+        if height <= 24:
+            console_h = 8 if self.console_expanded else 5
+            sizes: dict[str, int | str] = {
+                "#header": 1,
+                "#warning-strip": 1,
+                "#metrics-grid": 6 if self.console_expanded else 8,
+                "#tables-grid": 5 if self.console_expanded else 6,
+                "#console": console_h,
+                "#command": 3,
+            }
+            grid_min = 5 if self.console_expanded else 6
+        elif height < 36:
+            console_h = min(14, max(8, height // 2)) if self.console_expanded else 8
+            sizes = {
                 "#header": 1,
                 "#warning-strip": 1,
                 "#metrics-grid": 8,
-                "#tables-grid": 6,
-                "#console": 3,
+                "#tables-grid": "1fr",
+                "#console": console_h,
                 "#command": 3,
             }
-            if compact
-            else {
+            grid_min = 6
+        else:
+            console_h = 16 if self.console_expanded else 9
+            sizes = {
                 "#header": 1,
                 "#warning-strip": 1,
                 "#metrics-grid": "1fr",
                 "#tables-grid": "1fr",
-                "#console": 7,
+                "#console": console_h,
                 "#command": 3,
             }
-        )
+            grid_min = 10
+
         for widget_id, widget_height in sizes.items():
             widget = self.query_one(widget_id)
             widget.styles.height = widget_height
             if widget_id in {"#metrics-grid", "#tables-grid"}:
-                widget.styles.min_height = 8 if compact else 10
+                widget.styles.min_height = grid_min if widget_height == "1fr" else int(widget_height)
             elif isinstance(widget_height, int):
                 widget.styles.min_height = widget_height
 
+        console = self.query_one("#console", RichLog)
+        console.border_title = (
+            "CONSOLE [expanded — press c to shrink]"
+            if self.console_expanded
+            else "CONSOLE [press c to expand | :help for commands]"
+        )
+
     def on_key(self, event: events.Key) -> None:
-        if event.character in {":", "/"} and self.focused is not self.query_one("#command", Input):
+        cmd = self.query_one("#command", Input)
+        if event.character in {":", "/"} and self.focused is not cmd:
             event.stop()
-            self.query_one("#command", Input).focus()
+            cmd.focus()
+            return
+        if self.focused is cmd and self._cmd_history:
+            if event.key == "up":
+                event.stop()
+                if self._cmd_hist_idx < 0:
+                    self._cmd_hist_idx = len(self._cmd_history) - 1
+                elif self._cmd_hist_idx > 0:
+                    self._cmd_hist_idx -= 1
+                cmd.value = self._cmd_history[self._cmd_hist_idx]
+                cmd.cursor_position = len(cmd.value)
+            elif event.key == "down":
+                event.stop()
+                if self._cmd_hist_idx >= 0 and self._cmd_hist_idx + 1 < len(self._cmd_history):
+                    self._cmd_hist_idx += 1
+                    cmd.value = self._cmd_history[self._cmd_hist_idx]
+                else:
+                    self._cmd_hist_idx = -1
+                    cmd.value = ""
+                cmd.cursor_position = len(cmd.value)
 
     def refresh_data(self) -> None:
         if self.collector_failed is not None and self.collector_failed.is_set():
@@ -498,9 +573,11 @@ class AuroraApp(App[None]):
         warnings = list(self.warning_provider())
         warning = warnings[-1] if warnings else "No WARNING+ messages"
         if self.latest is not None and self.latest.cpu_package_temp_c is None:
-            warning = "CPU temp: N/A (LibreHardwareMonitor not running)"
-            if warnings and warnings[-1] != warning:
-                warning += f" | {warnings[-1]}"
+            lhm_msg = "CPU temp: N/A (LibreHardwareMonitor not running)"
+            if warnings and lhm_msg not in warnings[-1]:
+                warning = f"{lhm_msg} | {warnings[-1]}"
+            else:
+                warning = lhm_msg
         self.query_one("#warning-strip", Static).update(
             Text(warning, no_wrap=True, overflow="ellipsis")
         )
@@ -536,9 +613,9 @@ class AuroraApp(App[None]):
             severity = alert.severity.lower()
             style = _SEVERITY_COLORS.get(severity, "white")
             alert_table.add_row(
-                self._cell(alert.timestamp[-8:], "dim"),
+                self._cell(format_alert_time(alert.timestamp), "dim"),
                 self._cell(severity, style),
-                self._cell(ellipsize(alert.title, 48)),
+                self._cell(format_alert_title(alert, 52)),
                 key=alert.id,
             )
 
@@ -547,13 +624,18 @@ class AuroraApp(App[None]):
         return Text(value, style=style, no_wrap=True, overflow="ellipsis")
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
-        line = event.value.strip()
+        line = event.value.strip().lstrip(":/").strip()
         event.input.value = ""
         event.input.blur()
+        self._cmd_hist_idx = -1
+        if line:
+            self._cmd_history.append(line)
+            if len(self._cmd_history) > 50:
+                self._cmd_history.pop(0)
         try:
             command = parse_command(line)
         except ValueError as exc:
-            self.write_console(str(exc))
+            self.write_console(str(exc), style="red")
             return
         if command is not None:
             self.execute_command(command)
@@ -566,11 +648,7 @@ class AuroraApp(App[None]):
     def execute_command(self, command: ParsedCommand) -> None:
         name, argument = command.name, command.argument
         if name == "help":
-            self.write_console(
-                "status | mode <observe|assist|auto> | panic | unpanic | incidents [n] | inspect [id] | "
-                "actions [n] | approve <id> | reject <id> | undo <id> | models | health | workloads | "
-                "alerts [n] | tag <tag> | filter <info|warn|crit|all> | normal/dismiss [id] | pause/resume | quit"
-            )
+            self._write_help()
         elif name == "status":
             if self.latest is None:
                 self.write_console("No telemetry samples yet.")
@@ -721,10 +799,20 @@ class AuroraApp(App[None]):
         self.write_console(f"Alert {alert_id} {result}." if changed else "Alert not found.")
         self.refresh_data()
 
-    def write_console(self, message: str) -> None:
-        self.query_one("#console", RichLog).write(
-            Text(ellipsize(message, 180), no_wrap=True, overflow="ellipsis")
-        )
+    def _write_help(self) -> None:
+        console = self.query_one("#console", RichLog)
+        console.write(Text.assemble(("Defense:   ", "bold cyan"), ("mode <observe|assist|auto>  panic  unpanic  models  health  workloads", "")))
+        console.write(Text.assemble(("Incidents: ", "bold yellow"), ("incidents [n]  inspect [id]  actions [n]  approve <id>  reject <id>  undo <id>", "")))
+        console.write(Text.assemble(("Alerts/UI: ", "bold green"), ("status  alerts [n]  tag <idle|browsing|compile|gaming|stress>  filter <info|warn|crit|all>  normal/dismiss [id]", "")))
+        console.write(Text.assemble(("Controls:  ", "bold magenta"), ("pause  resume  clear  quit  |  Keys: c expand console, i inspect, p pause, n normal, d dismiss, x panic, q quit", "")))
+
+    def write_console(self, message: str, *, style: str = "") -> None:
+        self.query_one("#console", RichLog).write(Text(message, style=style))
+
+    def action_toggle_console(self) -> None:
+        if self.focused is not self.query_one("#command", Input):
+            self.console_expanded = not self.console_expanded
+            self._apply_responsive_layout(self.size.height)
 
     def action_focus_command(self) -> None:
         self.query_one("#command", Input).focus()

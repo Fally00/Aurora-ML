@@ -15,6 +15,9 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional, TextIO
 
+from rich.console import Console
+from rich.table import Table
+
 from config import (
     AUDIT_LOG_PATH,
     DB_PATH,
@@ -289,10 +292,39 @@ def _run_dashboard(storage: Any, *, mode: OperatingMode = "OBSERVE") -> int:
     return 1 if collector_failed.is_set() else 0
 
 
+def _cli_console() -> Optional[Console]:
+    """Return a Rich Console only on interactive terminals (keeps pipes/tests clean plain text)."""
+    return Console() if sys.stdout.isatty() else None
+
+
 def show_alerts(limit: int) -> int:
     """Print recent stored alerts, newest first."""
-    for alert in get_db().get_alerts(limit=limit):
-        _print_alert(alert)
+    alerts = get_db().get_alerts(limit=limit)
+    console = _cli_console()
+    if console is None:
+        for alert in alerts:
+            _print_alert(alert)
+        return 0
+    if not alerts:
+        console.print("[dim]No alerts recorded.[/dim]")
+        return 0
+    table = Table(title=f"Recent Alerts (showing {len(alerts)})", show_lines=False)
+    table.add_column("Severity", width=10)
+    table.add_column("Timestamp", style="dim", width=22)
+    table.add_column("Module", style="cyan", width=15)
+    table.add_column("Count", justify="right", width=5)
+    table.add_column("Title")
+    colors = {"critical": "bold red", "warning": "yellow", "info": "cyan"}
+    for alert in alerts:
+        sev = alert.severity.lower()
+        table.add_row(
+            f"[{colors.get(sev, 'white')}]{sev.upper()}[/]",
+            alert.timestamp[:19].replace("T", " "),
+            alert.module,
+            str(alert.grouped_count),
+            alert.title,
+        )
+    console.print(table)
     return 0
 
 
@@ -539,7 +571,30 @@ def cmd_train(args: argparse.Namespace) -> int:
 def cmd_models(args: argparse.Namespace) -> int:
     registry = ModelRegistry(args.models_dir or MODELS_DIR)
     if args.action == "list":
-        print(json.dumps(registry.list_models(), indent=2))
+        models = registry.list_models()
+        console = _cli_console()
+        if console is None or getattr(args, "as_json", False):
+            print(json.dumps(models, indent=2))
+            return 0
+        if not models:
+            console.print("[dim]No trained local models in registry. Run: python -m aurora train[/dim]")
+            return 0
+        table = Table(title="Local Model Registry")
+        table.add_column("Model", style="bold cyan")
+        table.add_column("Active Version")
+        table.add_column("SHA-256", justify="center")
+        table.add_column("Versions", justify="right")
+        table.add_column("Key Metrics")
+        for name, info in sorted(models.items()):
+            ver = info.get("active_version") or "—"
+            badge = "[bold green]OK[/]" if info.get("verified") else "[bold red]FAIL[/]"
+            metrics = info.get("metrics") or {}
+            summary = ", ".join(
+                f"{k}={v}" for k, v in metrics.items()
+                if k in {"threshold", "test_benign_fpr", "test_accuracy", "test_macro_f1", "classes"}
+            )
+            table.add_row(name, ver, badge, str(len(info.get("versions", []))), summary or "—")
+        console.print(table)
         return 0
     if args.action == "verify":
         models = registry.list_models()
@@ -581,11 +636,39 @@ def cmd_incidents(args: argparse.Namespace) -> int:
             return 1
         print(json.dumps(inc.to_dict(), indent=2))
         return 0
-    for inc in mgr.get_incidents(limit=args.limit):
-        print(
-            f"{inc.id[:8]}  {inc.severity.upper():8s}  conf={inc.confidence:.2f}  "
-            f"status={inc.response_status:16s}  sources={','.join(inc.sources)}  {inc.title}"
+    incs = mgr.get_incidents(limit=args.limit)
+    console = _cli_console()
+    if console is None or getattr(args, "as_json", False):
+        if getattr(args, "as_json", False):
+            print(json.dumps([i.to_dict() for i in incs], indent=2))
+            return 0
+        for inc in incs:
+            print(
+                f"{inc.id[:8]}  {inc.severity.upper():8s}  conf={inc.confidence:.2f}  "
+                f"status={inc.response_status:16s}  sources={','.join(inc.sources)}  {inc.title}"
+            )
+        return 0
+    if not incs:
+        console.print("[dim]No security incidents recorded.[/dim]")
+        return 0
+    table = Table(title=f"Correlated Security Incidents ({len(incs)})")
+    table.add_column("ID", style="bold", width=10)
+    table.add_column("Severity", width=10)
+    table.add_column("Conf", justify="right", width=6)
+    table.add_column("Status", width=16)
+    table.add_column("Sources", style="cyan")
+    table.add_column("Title")
+    colors = {"critical": "bold red", "warning": "yellow", "info": "cyan"}
+    for inc in incs:
+        table.add_row(
+            inc.id[:8],
+            f"[{colors.get(inc.severity, 'white')}]{inc.severity.upper()}[/]",
+            f"{inc.confidence:.2f}",
+            inc.response_status,
+            ",".join(inc.sources),
+            inc.title,
         )
+    console.print(table)
     return 0
 
 
@@ -650,7 +733,24 @@ def cmd_health() -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Aurora workload-aware autonomous host defender")
+    epilog = (
+        "Examples:\n"
+        "  aurora                                  Launch live security dashboard (OBSERVE mode)\n"
+        "  aurora run --mode assist --tag compile  Launch in ASSIST mode with workload tag\n"
+        "  aurora status                           Show latest metrics, ML models, and DB counts\n"
+        "  aurora train --model-type all           Train local anomaly & workload models\n"
+        "  aurora models list | verify | rollback  Manage SHA-256-verified local models\n"
+        "  aurora incidents --inspect <id>         Show full incident explanation & evidence\n"
+        "  aurora approve <id> | undo <id>         Approve or revert a containment action\n"
+        "  aurora panic                            Emergency disable autonomous actions\n"
+        "  aurora audit --verify                   Verify SHA-256 response audit chain\n"
+    )
+    parser = argparse.ArgumentParser(
+        prog="aurora",
+        description="Aurora — local, workload-aware, ML-driven Windows endpoint defender",
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     subparsers = parser.add_subparsers(dest="command")
 
     run_parser = subparsers.add_parser("run", help="collect telemetry, run ML defense, and open dashboard (default)")
@@ -670,12 +770,13 @@ def main(argv: list[str] | None = None) -> int:
 
     alerts_parser = subparsers.add_parser("alerts", help="print recent alerts from SQLite")
     alerts_parser.add_argument("--limit", type=int, default=20, help="number of recent alerts")
-    subparsers.add_parser("status", help="print latest snapshot and database counts")
+    subparsers.add_parser("status", help="print latest snapshot, defense mode, ML models, and DB counts")
     subparsers.add_parser("health", help="print component health registry snapshot")
 
     inc_parser = subparsers.add_parser("incidents", help="list or inspect correlated security incidents")
     inc_parser.add_argument("--limit", type=int, default=20)
     inc_parser.add_argument("--inspect", type=str, default=None, help="incident ID or prefix to inspect")
+    inc_parser.add_argument("--json", dest="as_json", action="store_true", help="output raw JSON")
 
     train_parser = subparsers.add_parser("train", help="train local ML models using leakage-free chronological splits")
     train_parser.add_argument("--csv", type=Path, default=None, help="optional CSV dataset path (default: SQLite DB)")
@@ -689,6 +790,7 @@ def main(argv: list[str] | None = None) -> int:
     models_parser.add_argument("action", choices=["list", "verify", "rollback"], nargs="?", default="list")
     models_parser.add_argument("name", nargs="?", default=None, help="model name for rollback")
     models_parser.add_argument("--models-dir", type=Path, default=None)
+    models_parser.add_argument("--json", dest="as_json", action="store_true", help="output raw JSON")
 
     actions_parser = subparsers.add_parser("actions", help="list response actions")
     actions_parser.add_argument("--limit", type=int, default=20)

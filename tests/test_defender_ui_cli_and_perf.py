@@ -19,7 +19,13 @@ from aurora.detect.signals import DetectionSignal
 from aurora.engine import DefenseEngine
 from aurora.telemetry.network_tracker import NetworkTracker
 from aurora.telemetry.process_tracker import ProcessRecord, ProcessTracker
-from aurora_ui import AuroraApp, ParsedCommand, parse_command
+from aurora_ui import (
+    AuroraApp,
+    ParsedCommand,
+    format_alert_time,
+    format_alert_title,
+    parse_command,
+)
 
 
 def _pilot(app: AuroraApp, fn, *, size=(120, 40)):
@@ -101,7 +107,46 @@ class TestOperationalDashboardIntegration:
                 assert engine.response.mode == "OBSERVE"
                 assert "PANIC/OBSERVE" in app.query_one("#header", Static).content.plain
 
+                # Console expand/shrink via 'c' and multi-line wrapped help
+                assert app.console_expanded is False
+                await pilot.press("c")
+                await pilot.pause()
+                assert app.console_expanded is True
+                app.execute_command(ParsedCommand("help"))
+                await pilot.pause()
+                await pilot.press("c")
+                await pilot.pause()
+                assert app.console_expanded is False
+
             _pilot(app, scenario)
+        finally:
+            db.close_all()
+
+    def test_alert_time_and_title_formatting_and_standard_terminal_console_height(self, tmp_path: Path) -> None:
+        from Core.alerts import Alert
+
+        formatted = format_alert_time("2026-12-20T19:08:23.168+00:00")
+        assert len(formatted) == 8 and formatted.count(":") == 2 and "+00" not in formatted
+        assert format_alert_time("2026-11-17 01:02:03") == "01:02:03"
+
+        alert = Alert(
+            module="module_b",
+            severity="warning",
+            title="Watched file deleted",
+            signals={"path": r"C:\Users\dev\Documents\report.docx"},
+        )
+        assert format_alert_title(alert) == "Watched file deleted: report.docx"
+
+        db = MetricsDB(str(tmp_path / "std_term.db"))
+        try:
+            app = AuroraApp(db)
+
+            async def check_30_row(_pilot):
+                # Standard 120x30 Windows Terminal gives console 8 rows (6 inner lines), not 3
+                assert app.query_one("#console").region.height >= 8
+                assert app.query_one("#command").region.bottom <= 30
+
+            _pilot(app, check_30_row, size=(120, 30))
         finally:
             db.close_all()
 
