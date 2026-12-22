@@ -5,12 +5,15 @@ from __future__ import annotations
 import ipaddress
 import ntpath
 import os
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Mapping, Optional
 
 from aurora.incidents import Incident
 from config import DATA_DIR, ROOT_DIR
+
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
 
 OperatingMode = Literal["OBSERVE", "ASSIST", "AUTO"]
 VALID_MODES: frozenset[str] = frozenset({"OBSERVE", "ASSIST", "AUTO"})
@@ -87,6 +90,49 @@ class PolicyDecision:
     checks_failed: list[str] = field(default_factory=list)
 
 
+def _dynamic_protected_prefixes() -> tuple[str, ...]:
+    """Derive active Windows OS protected directories from host environment variables."""
+    prefixes: list[str] = list(PROTECTED_PATH_PREFIXES)
+    for var in ("SystemRoot", "WINDIR", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"):
+        val = os.environ.get(var, "").strip()
+        if val:
+            norm = ntpath.normpath(val.replace("/", "\\")).lower().rstrip("\\") + "\\"
+            if norm not in prefixes:
+                prefixes.append(norm)
+    progdata = os.environ.get("ProgramData", "").strip()
+    if progdata:
+        base = ntpath.normpath(progdata.replace("/", "\\")).lower().rstrip("\\")
+        for sub in ("\\microsoft\\windows defender\\", "\\microsoft\\windows\\"):
+            p = base + sub
+            if p not in prefixes:
+                prefixes.append(p)
+    sysdrive = os.environ.get("SystemDrive", "").strip()
+    if sysdrive:
+        drv = sysdrive.rstrip("\\/").lower()
+        for sub in ("\\boot\\", "\\efi\\"):
+            p = drv + sub
+            if p not in prefixes:
+                prefixes.append(p)
+    return tuple(prefixes)
+
+
+def is_reparse_or_symlink(path: str | Path) -> tuple[bool, str]:
+    """Return (True, reason) if ``path`` or any existing ancestor is a symlink/junction/reparse point."""
+    raw = Path(path)
+    candidates = [raw, *raw.parents]
+    for candidate in candidates:
+        try:
+            st = os.lstat(candidate)
+        except OSError:
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            return True, f"path component is a symlink: {candidate}"
+        attrs = getattr(st, "st_file_attributes", 0)
+        if attrs & _FILE_ATTRIBUTE_REPARSE_POINT:
+            return True, f"path component is a Windows reparse point/junction: {candidate}"
+    return False, ""
+
+
 class SafetyPolicy:
     """Enforces mode rules, allowlists, confidence/corroboration gates, and abstention."""
 
@@ -108,6 +154,7 @@ class SafetyPolicy:
         self.allowlisted_paths = {self._norm(p) for p in (allowlisted_paths or set())}
         self.allowlisted_ips = set(allowlisted_ips or set())
         self.own_pid = os.getpid() if own_pid is None else own_pid
+        self._protected_prefixes = _dynamic_protected_prefixes()
         self._protected_roots = (
             self._norm(ROOT_DIR),
             self._norm(DATA_DIR),
@@ -119,6 +166,19 @@ class SafetyPolicy:
         if len(raw) >= 2 and raw[1] == ":" and raw[0].isalpha():
             return ntpath.normpath(raw.replace("/", "\\")).lower()
         return os.path.normcase(os.path.abspath(raw)).lower().replace("/", "\\")
+
+    def _matches_protected_norm(self, norm: str) -> tuple[bool, str]:
+        for prefix in self._protected_prefixes:
+            p_norm = prefix.replace("/", "\\").lower()
+            if norm.startswith(p_norm):
+                return True, f"matches protected OS prefix {prefix}"
+        for root in self._protected_roots:
+            if norm == root or norm.startswith(root.rstrip("\\") + "\\"):
+                return True, "inside Aurora installation or data directory"
+        for allowed in self.allowlisted_paths:
+            if norm == allowed or norm.startswith(allowed.rstrip("\\") + "\\"):
+                return True, "matches user allowlisted path"
+        return False, ""
 
     def is_protected_process(self, *, pid: Optional[int] = None, name: str = "", exe_path: str = "") -> tuple[bool, str]:
         if pid is not None and (pid <= 4 or pid == self.own_pid):
@@ -137,17 +197,27 @@ class SafetyPolicy:
     def is_protected_path(self, path: str) -> tuple[bool, str]:
         if not path or not path.strip():
             return True, "empty path"
-        norm = self._norm(path)
-        for prefix in PROTECTED_PATH_PREFIXES:
-            p_norm = prefix.replace("/", "\\").lower()
-            if norm.startswith(p_norm):
-                return True, f"matches protected OS prefix {prefix}"
-        for root in self._protected_roots:
-            if norm == root or norm.startswith(root.rstrip("\\") + "\\"):
-                return True, "inside Aurora installation or data directory"
-        for allowed in self.allowlisted_paths:
-            if norm == allowed or norm.startswith(allowed.rstrip("\\") + "\\"):
-                return True, "matches user allowlisted path"
+        # Reject symlinks, junctions, and reparse points to prevent protected-path escape.
+        is_link, link_reason = is_reparse_or_symlink(path)
+        if is_link:
+            return True, f"refusing symlink/junction/reparse target ({link_reason})"
+
+        # Check both lexical path AND resolved canonical path when the file exists.
+        lexical = self._norm(path)
+        prot, reason = self._matches_protected_norm(lexical)
+        if prot:
+            return True, reason
+
+        try:
+            if os.path.lexists(path):
+                resolved = self._norm(os.path.realpath(path))
+                if resolved != lexical:
+                    prot_r, reason_r = self._matches_protected_norm(resolved)
+                    if prot_r:
+                        return True, f"canonical target {reason_r}"
+        except OSError:
+            return True, "could not safely resolve filesystem path"
+
         if Path(path).is_dir():
             return True, "directories are never quarantined"
         return False, ""

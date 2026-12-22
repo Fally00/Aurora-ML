@@ -154,6 +154,7 @@ class ProcessBehaviorAnalyzer:
                         evidence={
                             "parent_name": proc.parent_name,
                             "ppid": proc.ppid,
+                            "create_time": proc.create_time,
                             "ancestry": list(proc.ancestry),
                             "exe_sha256": proc.exe_sha256,
                             "cmdline_summary": proc.cmdline_summary,
@@ -179,6 +180,7 @@ class ProcessBehaviorAnalyzer:
                         evidence={
                             "parent_name": proc.parent_name,
                             "ppid": proc.ppid,
+                            "create_time": proc.create_time,
                             "ancestry": list(proc.ancestry),
                             "exe_sha256": proc.exe_sha256,
                         },
@@ -217,6 +219,7 @@ class ProcessBehaviorAnalyzer:
                     file_path=proc.exe_path,
                     evidence={
                         "parent_name": proc.parent_name,
+                        "create_time": proc.create_time,
                         "ancestry": list(proc.ancestry),
                         "exe_sha256": proc.exe_sha256,
                         "in_startup": in_startup,
@@ -245,6 +248,7 @@ class ProcessBehaviorAnalyzer:
                             exe_path=proc.exe_path or None,
                             evidence={
                                 "parent_name": proc.parent_name,
+                                "create_time": proc.create_time,
                                 "cmdline_summary": proc.cmdline_summary,
                                 "exe_sha256": proc.exe_sha256,
                             },
@@ -279,6 +283,7 @@ class ProcessBehaviorAnalyzer:
                         exe_path=proc.exe_path,
                         file_path=proc.exe_path,
                         evidence={
+                            "create_time": proc.create_time,
                             "cpu_percent": proc.cpu_percent,
                             "memory_rss_mb": proc.memory_rss_mb,
                             "num_threads": proc.num_threads,

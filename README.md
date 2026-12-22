@@ -13,7 +13,7 @@ Aurora distinguishes clearly between what is implemented, mocked, host-validated
 
 | Capability | Implemented | Unit / Integration / Safety Tests | Validated on Windows Host | Validated Under Multi-Workload Soak / Hardware |
 |---|---|---|---|---|
-| Storage WAL, thread ownership, SQL validation | Yes | Yes (112 baseline + stabilization tests) | Yes | Partial (short live runs; 7-day rollover tested via mocks) |
+| Storage WAL, thread ownership, SQL validation | Yes | Yes (core stabilization & concurrency suite) | Yes | Partial (short live runs; 7-day rollover tested via mocks) |
 | Collector v2 + NVML GPU telemetry | Yes | Yes | Yes (live RTX NVML verified: util, temp, VRAM) | Pending 10-min multi-workload hardware soak |
 | LibreHardwareMonitor CPU package temp | Yes | Yes (mocked WMI) | Degrades cleanly when LHM is not running | Pending host run with LHM WMI active |
 | Process & network lifecycle trackers | Yes | Yes | Process tracker live; network table requires host (non-sandbox) | Pending elevated multi-workload soak |
@@ -24,7 +24,7 @@ Aurora distinguishes clearly between what is implemented, mocked, host-validated
 | Multi-source incident correlation & explainability | Yes | Yes | Yes (SQLite persistence + UI inspection) | Pending adversarial red-team test VM validation |
 | Autonomous response (`OBSERVE` / `ASSIST` / `AUTO`), allowlists, undo, SHA-256 audit log | Yes | Yes (policy, quarantine restore, mock netsh/process) | Quarantine vault live; `netsh` & process suspend tested via mocks/injectors | Pending elevated live firewall & isolated VM adversarial testing |
 | On-demand GPU Assistant (`a` screen + `aurora chat` + `aurora llm`) | Yes | Yes (prompt-injection, gaming/VRAM governor, Win32 Job Object, SHA-256 tamper, proposal -> approve -> undo) | Yes (grounded mode + live RTX 5050 VRAM probe verified in `Aurora.exe`) | Pending live `llama-server.exe` + 3B GGUF download & token-speed soak |
-| Textual operational dashboard, CLI (`python -m aurora`), & one-file `Aurora.exe` | Yes | Yes (`161 passed`, `80%` coverage, `App.run_test()` pilot) | Yes (`dist\Aurora.exe` 30.7 MB built & smoke-tested on Windows 11) | Pending CI release signing/distribution |
+| Desktop GUI, Textual dashboard, CLI (`python -m aurora`), & `--onedir` bundle | Yes | Yes (`190+ passed`, `> 75%` coverage, CI min `65%`, adversarial safety tests) | Yes (`dist\Aurora\Aurora.exe` + `aurora-cli.exe` built & smoke-tested in CI) | Pending CI release signing/distribution |
 
 ---
 
@@ -263,9 +263,11 @@ Honoring the leakage-free `train`/`validation`/`test` group splits from `Data/da
 
 ---
 
-## Known Limitations & Roadmap
+## Known Limitations, Threat Model & Roadmap
 
-- **Long-horizon hardware validation:** Live multi-workload benchmarks (`idle`, `cpu_burst`, `io_burst`) confirm CPU/RSS/latency budgets on Windows 11 + RTX 5050, while 10-minute sustained browsing/gaming/stress soak testing and elevated Windows Event Log / live `netsh` firewall verification remain to be executed by an operator.
+- **Integrity vs. authenticity (trust model):** SHA-256 model manifests and hash-chained `response_audit.jsonl` detect accidental corruption and partial tampering, but do **not** establish cryptographic authenticity against an attacker who already has write access to `Data/` (they could rewrite both files and recompute hashes). Asymmetric manifest signing, externally anchored audit checkpoints, and code-signed release binaries remain roadmap items.
+- **ML generalization vs. host anomaly detection:** Local Isolation Forest + per-workload baselines detect host behavioral deviations (and never trigger remediation alone), whereas external benchmark classifiers (SWEAT resource / CICIDS-2017 unseen-day intrusion at `56.8%`) are research evaluations illustrating distribution shift—not drop-in intrusion classifiers.
+- **Long-horizon hardware validation:** Live multi-workload benchmarks (`idle`, `cpu_burst`, `io_burst`) confirm CPU/RSS/latency budgets on Windows 11 + RTX 5050, while 10-minute sustained browsing/gaming/stress soak testing, elevated Windows Event Log / live `netsh` firewall verification, and isolated VM adversarial testing remain pending.
 - **Per-host model calibration:** Local models in `Data/models/` are ignored by Git and trained per machine (`python -m aurora train`). Collect additional `browsing`, `gaming`, and `stress` sessions on your host to expand workload classification beyond the initial `idle`/`compile` calibration.
 - **Kernel/ETW depth:** Aurora operates strictly in user space via `psutil`, `watchdog`, NVML, WMI, and Windows Event Log subscriptions (no kernel driver). Very short-lived (<1s) processes between poll ticks may be missed unless captured by Event Log or file watcher signals.
 - **Git history cleanup:** Legacy `.pkl` binaries have been untracked/ignored; purging them from historical commits requires a coordinated `git filter-repo` rewrite by the repository owner.

@@ -231,6 +231,8 @@ class WorkloadProfileStore:
             if label != "unknown"
         }
         self._blocked_updates = 0
+        self._probationary_rejections = 0
+        self._trusted_snapshots: dict[str, dict[str, Any]] = {}
         if self._path is not None and self._path.exists():
             self.load()
 
@@ -238,6 +240,32 @@ class WorkloadProfileStore:
     def blocked_updates(self) -> int:
         """Number of untrusted observations rejected to prevent baseline poisoning."""
         return self._blocked_updates
+
+    @property
+    def probationary_rejections(self) -> int:
+        """Number of extreme-drift observations held back by the probationary guard."""
+        return self._probationary_rejections
+
+    def snapshot_trusted(self, workload: Optional[str] = None) -> list[str]:
+        """Preserve a deep copy of current mature profile(s) for future baseline rollback."""
+        saved: list[str] = []
+        with self._lock:
+            targets = [workload] if workload else list(self._profiles.keys())
+            for lbl in targets:
+                prof = self._profiles.get(lbl)
+                if prof is not None and prof.sample_count > 0:
+                    self._trusted_snapshots[lbl] = prof.to_dict()
+                    saved.append(lbl)
+        return saved
+
+    def rollback_to_snapshot(self, workload: str) -> bool:
+        """Restore a workload profile to its last preserved trusted snapshot."""
+        with self._lock:
+            snap = self._trusted_snapshots.get(workload)
+            if snap is None:
+                return False
+            self._profiles[workload] = WorkloadProfile.from_dict(snap)
+            return True
 
     def get_profile(self, workload: str) -> WorkloadProfile:
         with self._lock:
@@ -267,8 +295,9 @@ class WorkloadProfileStore:
         process_names: Sequence[str] = (),
         confidence: float = 1.0,
         trusted: bool = True,
+        max_probation_z: float = 4.0,
     ) -> bool:
-        """Update the workload baseline only when the observation is trusted and confident."""
+        """Update the workload baseline only when trusted, confident, and within drift bounds."""
         if not trusted:
             with self._lock:
                 self._blocked_updates += 1
@@ -283,7 +312,28 @@ class WorkloadProfileStore:
             if profile is None:
                 profile = WorkloadProfile(label=workload)
                 self._profiles[workload] = profile
-            profile.update(metrics, process_names, alpha=self._decay_alpha)
+
+            # Probationary drift guard on mature profiles: even if no detector fired,
+            # reject extreme single-tick jumps and clamp per-update metric drift.
+            clamped: dict[str, Optional[float]] = dict(metrics)
+            if profile.is_mature(self._maturity_samples):
+                for name, floor in _METRIC_FLOORS.items():
+                    val = metrics.get(name)
+                    base = profile.metrics.get(name)
+                    if val is None or base is None or base.sample_count < 10:
+                        continue
+                    z = abs(base.z_score(val, floor))
+                    if z > max_probation_z:
+                        self._probationary_rejections += 1
+                        return False
+                    center, scale = base.center_and_scale(floor)
+                    limit = 3.5 * scale
+                    clamped[name] = max(center - limit, min(center + limit, float(val)))
+
+                if workload not in self._trusted_snapshots:
+                    self._trusted_snapshots[workload] = profile.to_dict()
+
+            profile.update(clamped, process_names, alpha=self._decay_alpha)
         return True
 
     def evaluate(

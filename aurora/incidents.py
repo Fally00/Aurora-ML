@@ -172,7 +172,13 @@ def recommend_response(incident: Incident) -> dict[str, Any]:
     if pid and proc_name and incident.confidence >= 0.78:
         return {
             "action_type": "suspend_process",
-            "target": {"pid": int(pid), "name": str(proc_name), "exe_path": incident.process_info.get("exe_path", "")},
+            "target": {
+                "pid": int(pid),
+                "name": str(proc_name),
+                "exe_path": incident.process_info.get("exe_path", ""),
+                "create_time": incident.process_info.get("create_time"),
+                "exe_sha256": incident.process_info.get("exe_sha256"),
+            },
             "reason": (
                 f"Corroborated suspicious process {proc_name} (PID {pid}) across "
                 f"{len(incident.sources)} evidence sources (confidence {incident.confidence:.2f})."
@@ -365,6 +371,7 @@ class IncidentManager:
                 "pid": sig.pid,
                 "name": sig.process_name or "unknown",
                 "exe_path": sig.exe_path or "",
+                "create_time": sig.evidence.get("create_time"),
                 "parent_name": sig.evidence.get("parent_name", ""),
                 "ancestry": sig.evidence.get("ancestry", []),
                 "exe_sha256": sig.evidence.get("exe_sha256"),

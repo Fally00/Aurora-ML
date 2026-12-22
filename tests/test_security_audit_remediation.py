@@ -1,0 +1,389 @@
+"""Adversarial security & reliability regression tests for Findings 01-09."""
+
+from __future__ import annotations
+
+import os
+import threading
+import time
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from Core.alerts import Alert
+from Core.schema_v2 import SystemSnapshotV2
+from Data.storage import MetricsDB
+from aurora.detect.signals import DetectionSignal
+from aurora.engine import DefenseEngine
+from aurora.incidents import IncidentManager
+from aurora.response.actions import ActionExecutor, ActionRecord, QuarantineVault
+from aurora.response.audit import AuditLog
+from aurora.response.engine import ResponseEngine
+from aurora.response.policy import SafetyPolicy
+from aurora.telemetry.process_tracker import _sanitize_cmdline
+from aurora.workload.profiles import WorkloadProfileStore
+
+
+class _FakeProc:
+    def __init__(self, pid: int, name: str, exe_path: str, create_time: float) -> None:
+        self._pid = pid
+        self._name = name
+        self._exe = exe_path
+        self._ct = create_time
+        self.suspended = False
+        self.resumed = False
+
+    def name(self) -> str:
+        return self._name
+
+    def exe(self) -> str:
+        return self._exe
+
+    def create_time(self) -> float:
+        return self._ct
+
+    def suspend(self) -> None:
+        self.suspended = True
+
+    def resume(self) -> None:
+        self.resumed = True
+
+
+def _make_response_engine(tmp_path: Path, *, process_factory=None) -> tuple[MetricsDB, IncidentManager, ResponseEngine]:
+    db = MetricsDB(str(tmp_path / "sec_audit.db"))
+    mgr = IncidentManager(db)
+    policy = SafetyPolicy()
+    vault = QuarantineVault(tmp_path / "vault", policy=policy)
+    executor = ActionExecutor(
+        vault=vault,
+        policy=policy,
+        process_factory=process_factory or (lambda pid: _FakeProc(pid, "evil.exe", str(tmp_path / "evil.exe"), 1000.0)),
+    )
+    resp = ResponseEngine(
+        storage=db,
+        incidents=mgr,
+        policy=policy,
+        executor=executor,
+        audit_log=AuditLog(tmp_path / "audit.jsonl"),
+        mode="ASSIST",
+        mode_config_path=tmp_path / "mode.json",
+        emergency_disable_path=tmp_path / "emergency_disabled",
+    )
+    return db, mgr, resp
+
+
+class TestFinding01EmergencyDisableEnforcement:
+    def test_approve_action_cannot_bypass_emergency_disable(self, tmp_path: Path) -> None:
+        db, _mgr, resp = _make_response_engine(tmp_path)
+        try:
+            target_file = tmp_path / "Temp" / "dropper.exe"
+            target_file.parent.mkdir()
+            target_file.write_bytes(b"PAYLOAD")
+
+            _dec, rec = resp.propose_action(
+                incident_id="inc-emg-1",
+                action_type="quarantine_file",
+                target={"path": str(target_file)},
+                justification="corroborated dropper",
+            )
+            assert rec is not None and rec.status == "pending"
+
+            # Engage panic via external marker file (simulating concurrent panic toggle)
+            resp._emergency_file.write_text("EMERGENCY_DISABLED\n", encoding="utf-8")
+            with pytest.raises(PermissionError, match="Emergency autonomous disable"):
+                resp.approve_action(rec.action_id, actor="operator")
+            assert target_file.exists(), "File must NOT be moved when emergency disable is active"
+        finally:
+            db.close_all()
+
+    def test_emergency_disable_cancels_all_pending_actions_beyond_200(self, tmp_path: Path) -> None:
+        db, _mgr, resp = _make_response_engine(tmp_path)
+        try:
+            for i in range(215):
+                rec = ActionRecord(
+                    incident_id=f"inc-bulk-{i}",
+                    action_type="quarantine_file",
+                    target={"path": str(tmp_path / f"f_{i}.exe")},
+                    justification="test",
+                    mode="ASSIST",
+                    status="pending",
+                )
+                resp._save_action(rec)
+
+            cancelled = resp.emergency_disable(actor="operator")
+            assert cancelled == 215
+            assert resp._list_actions_by_status("pending") == []
+        finally:
+            db.close_all()
+
+
+class TestFinding02SymlinkAndDynamicProtectedPaths:
+    def test_dynamic_windows_env_roots_are_protected(self) -> None:
+        with patch.dict(
+            os.environ,
+            {"SystemRoot": r"D:\CustomWindows", "ProgramFiles": r"E:\CustomPrograms"},
+            clear=False,
+        ):
+            pol = SafetyPolicy()
+            prot_win, _ = pol.is_protected_path(r"D:\CustomWindows\System32\kernel32.dll")
+            prot_pf, _ = pol.is_protected_path(r"E:\CustomPrograms\App\app.exe")
+            assert prot_win is True
+            assert prot_pf is True
+
+    def test_symlink_target_is_rejected_by_policy_and_quarantine_vault(self, tmp_path: Path) -> None:
+        real_file = tmp_path / "real_target.exe"
+        real_file.write_bytes(b"SENSITIVE_TARGET")
+        link_path = tmp_path / "Downloads" / "symlink_bait.exe"
+        link_path.parent.mkdir()
+        try:
+            os.symlink(real_file, link_path)
+        except (OSError, NotImplementedError):
+            pytest.skip("OS environment does not permit unprivileged symlink creation")
+
+        pol = SafetyPolicy()
+        prot, reason = pol.is_protected_path(str(link_path))
+        assert prot is True and "symlink" in reason.lower()
+
+        vault = QuarantineVault(tmp_path / "vault", policy=pol)
+        with pytest.raises(PermissionError, match="symlink|reparse|protected"):
+            vault.quarantine(link_path, action_id="act-sym-1", evidence={})
+        assert real_file.exists(), "Underlying symlink target must NEVER be touched"
+
+    def test_windows_reparse_point_junction_rejected_even_without_symlink_privs(self, tmp_path: Path) -> None:
+        fake_junc = tmp_path / "Downloads" / "junction_file.exe"
+        fake_junc.parent.mkdir()
+        fake_junc.write_bytes(b"BAIT")
+
+        class _FakeReparseStat:
+            st_mode = 0o100644
+            st_file_attributes = 0x0400  # FILE_ATTRIBUTE_REPARSE_POINT
+
+        pol = SafetyPolicy()
+        with patch("aurora.response.policy.os.lstat", return_value=_FakeReparseStat()):
+            prot, reason = pol.is_protected_path(str(fake_junc))
+            assert prot is True and "reparse" in reason.lower()
+
+            vault = QuarantineVault(tmp_path / "vault", policy=pol)
+            with pytest.raises(PermissionError, match="reparse|symlink"):
+                vault.quarantine(fake_junc, action_id="act-junc-1", evidence={})
+        assert fake_junc.exists()
+
+
+class TestFinding03ProcessIdentityVerification:
+    def test_pid_reuse_aborts_suspend_and_resume(self, tmp_path: Path) -> None:
+        live_proc = _FakeProc(pid=4242, name="notepad.exe", exe_path=str(tmp_path / "notepad.exe"), create_time=2000.0)
+        vault = QuarantineVault(tmp_path / "vault")
+        executor = ActionExecutor(vault=vault, process_factory=lambda _pid: live_proc)
+
+        # Case A: PID reused (different create_time / name) BEFORE suspend -> MUST ABORT!
+        rec_stale = ActionRecord(
+            incident_id="inc-pid-reuse",
+            action_type="suspend_process",
+            target={
+                "pid": 4242,
+                "name": "evil_dropper.exe",
+                "exe_path": str(tmp_path / "Temp" / "evil_dropper.exe"),
+                "create_time": 1000.0,
+            },
+            justification="suspicious",
+            mode="ASSIST",
+        )
+        with pytest.raises(RuntimeError, match="Process identity mismatch"):
+            executor.execute(rec_stale)
+        assert live_proc.suspended is False
+
+        # Case B: PID reused by protected OS process (lsass.exe) -> MUST REFUSE!
+        lsass_proc = _FakeProc(pid=4242, name="lsass.exe", exe_path=r"C:\Windows\System32\lsass.exe", create_time=1000.0)
+        exec_lsass = ActionExecutor(vault=vault, process_factory=lambda _pid: lsass_proc)
+        with pytest.raises(PermissionError, match="protected process"):
+            exec_lsass.execute(rec_stale)
+        assert lsass_proc.suspended is False
+
+        # Case C: Suspend valid matching process, then PID gets reused before undo -> resume MUST ABORT!
+        evil_proc = _FakeProc(
+            pid=5151,
+            name="evil_dropper.exe",
+            exe_path=str(tmp_path / "Temp" / "evil_dropper.exe"),
+            create_time=1500.0,
+        )
+        current = {"proc": evil_proc}
+        exec_dyn = ActionExecutor(vault=vault, process_factory=lambda _pid: current["proc"])
+        rec_ok = ActionRecord(
+            incident_id="inc-pid-ok",
+            action_type="suspend_process",
+            target={
+                "pid": 5151,
+                "name": "evil_dropper.exe",
+                "exe_path": str(tmp_path / "Temp" / "evil_dropper.exe"),
+                "create_time": 1500.0,
+            },
+            justification="suspicious",
+            mode="ASSIST",
+        )
+        exec_dyn.execute(rec_ok)
+        assert evil_proc.suspended is True
+
+        # Swap PID 5151 to a newly spawned benign process before undo
+        reused = _FakeProc(pid=5151, name="chrome.exe", exe_path=str(tmp_path / "chrome.exe"), create_time=1900.0)
+        current["proc"] = reused
+        with pytest.raises(RuntimeError, match="Process identity mismatch"):
+            exec_dyn.undo(rec_ok)
+        assert reused.resumed is False
+
+
+class TestFinding04ApprovalValidatesExactActionRecordTarget:
+    def test_approve_action_validates_action_record_target_not_incident_target(self, tmp_path: Path) -> None:
+        db, mgr, resp = _make_response_engine(tmp_path)
+        try:
+            # Create a benign-looking incident recommending quarantine of a safe Temp path
+            safe_file = tmp_path / "Temp" / "harmless.exe"
+            safe_file.parent.mkdir()
+            safe_file.write_bytes(b"DATA")
+            inc = mgr.ingest_signals([
+                DetectionSignal(
+                    source="file_monitor",
+                    rule_id="file_executable_change",
+                    title="Dropper detected",
+                    description="dropped",
+                    severity="warning",
+                    confidence=0.80,
+                    workload="idle",
+                    file_path=str(safe_file),
+                    evidence={"executable": True},
+                )
+            ])[0]
+
+            # Pending ActionRecord points to a PROTECTED Windows OS file instead of incident's file!
+            tampered_rec = ActionRecord(
+                incident_id=inc.id,
+                action_type="quarantine_file",
+                target={"path": r"C:\Windows\System32\cmd.exe"},
+                justification="mismatched target",
+                mode="ASSIST",
+                status="pending",
+            )
+            resp._save_action(tampered_rec)
+
+            with pytest.raises(PermissionError, match="Refused|protected"):
+                resp.approve_action(tampered_rec.action_id, actor="operator")
+            saved = resp.get_action(tampered_rec.action_id)
+            assert saved is not None and saved.status == "denied"
+
+            # Standalone ActionRecord with NO incident_id row pointing to protected path -> ALSO DENIED!
+            orphan_rec = ActionRecord(
+                incident_id="nonexistent-incident-id",
+                action_type="quarantine_file",
+                target={"path": r"C:\Windows\System32\notepad.exe"},
+                justification="orphan protected target",
+                mode="ASSIST",
+                status="pending",
+            )
+            resp._save_action(orphan_rec)
+            with pytest.raises(PermissionError, match="Refused|protected"):
+                resp.approve_action(orphan_rec.action_id, actor="operator")
+        finally:
+            db.close_all()
+
+
+class TestFindings05And06EngineLifecycleAndPriorityQueues:
+    def test_stop_raises_timeout_and_prevents_duplicate_worker_when_stuck(self, tmp_path: Path) -> None:
+        db = MetricsDB(str(tmp_path / "stuck.db"))
+        release = threading.Event()
+        entered = threading.Event()
+        engine = DefenseEngine(
+            db,
+            models_dir=str(tmp_path / "models"),
+            profiles_path=str(tmp_path / "profiles.json"),
+        )
+        try:
+            def slow_snap(_snap):
+                entered.set()
+                release.wait(timeout=3.0)
+                return []
+
+            engine.process_snapshot = slow_snap  # type: ignore[method-assign]
+            engine.start()
+            original_worker = engine._worker
+            engine.submit_snapshot(SystemSnapshotV2(cpu_pct=10.0, ram_pct=40.0, disk_pct=50.0))
+            assert entered.wait(timeout=2.0)
+
+            with pytest.raises(TimeoutError, match="failed to stop"):
+                engine.stop(timeout=0.05)
+
+            # Worker reference must remain intact so start() CANNOT spawn a duplicate worker!
+            assert engine.is_active is True
+            engine.start()
+            assert engine._worker is original_worker
+        finally:
+            release.set()
+            engine.stop(timeout=3.0)
+            db.close_all()
+
+    def test_priority_alert_queue_survives_snapshot_flood_and_drains_first(self, tmp_path: Path) -> None:
+        db = MetricsDB(str(tmp_path / "prio.db"))
+        engine = DefenseEngine(
+            db,
+            models_dir=str(tmp_path / "models"),
+            profiles_path=str(tmp_path / "profiles.json"),
+            queue_maxsize=16,
+        )
+        try:
+            # Flood the Priority 2 snapshot queue to overflow
+            for i in range(25):
+                engine.submit_snapshot(SystemSnapshotV2(cpu_pct=float(i), ram_pct=40.0, disk_pct=50.0))
+            assert engine.dropped_snapshot_events == 9
+            assert engine.dropped_security_events == 0
+
+            # Priority 1 security alert MUST still enqueue with zero security drops!
+            sec_alert = Alert(
+                module="module_b",
+                severity="critical",
+                title="Startup executable created",
+                signals={"path": str(tmp_path / "Startup" / "evil.exe"), "executable": True, "startup_path": True},
+            )
+            assert engine.submit_alert(sec_alert) is True
+            assert engine.dropped_security_events == 0
+
+            # Dequeue MUST return Priority 1 security alert BEFORE any queued snapshot!
+            first = engine._dequeue_next(timeout=0.1)
+            assert first is not None and first[0] == "alert"
+        finally:
+            db.close_all()
+
+
+class TestFinding07And09CmdlineRedactionAndBaselineTrust:
+    def test_cmdline_redacts_secrets_tokens_and_url_credentials(self) -> None:
+        cmd1 = ["python.exe", "deploy.py", "--env", "prod", "--api-key", "SUPER_SECRET_999", "--password=MyPass!123"]
+        s1 = _sanitize_cmdline(cmd1)
+        assert "SUPER_SECRET_999" not in s1
+        assert "MyPass!123" not in s1
+        assert "[REDACTED]" in s1
+        assert "deploy.py" in s1 and "--env prod" in s1
+
+        cmd2 = "curl -H 'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.secretpayload' https://admin:hunter2@api.example.com/v1"
+        s2 = _sanitize_cmdline(cmd2, max_len=240)
+        assert "eyJhbGciOiJIUzI1NiJ9" not in s2
+        assert "hunter2" not in s2
+        assert "[REDACTED]" in s2
+
+    def test_probationary_baseline_rejects_unflagged_spikes_and_supports_rollback(self, tmp_path: Path) -> None:
+        store = WorkloadProfileStore(tmp_path / "profiles.json", maturity_samples=30)
+        # Train mature idle baseline at ~5% CPU
+        for _ in range(35):
+            assert store.update("idle", {"cpu_pct": 5.0, "ram_pct": 40.0}, confidence=0.95, trusted=True)
+
+        assert store.update("unknown", {"cpu_pct": 99.0}, confidence=1.0, trusted=True) is False
+        store.snapshot_trusted("idle")
+
+        # Sudden unflagged 95% CPU spike during idle -> rejected by probationary guard!
+        accepted = store.update("idle", {"cpu_pct": 95.0, "ram_pct": 40.0}, confidence=0.95, trusted=True)
+        assert accepted is False
+        assert store.probationary_rejections >= 1
+
+        # Simulate gradual drift then roll back cleanly to trusted snapshot
+        orig_mean = store.get_profile("idle").metrics["cpu_pct"].ewma_mean
+        for _ in range(15):
+            store.update("idle", {"cpu_pct": 18.0, "ram_pct": 40.0}, confidence=0.95, trusted=True)
+        assert store.get_profile("idle").metrics["cpu_pct"].ewma_mean > orig_mean
+        assert store.rollback_to_snapshot("idle") is True
+        assert abs(store.get_profile("idle").metrics["cpu_pct"].ewma_mean - orig_mean) < 0.01

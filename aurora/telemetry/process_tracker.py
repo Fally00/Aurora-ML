@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import re
 import threading
 import time
 from collections import OrderedDict
@@ -108,15 +109,64 @@ class _BoundedHashCache:
         return digest
 
 
+_SECRET_FLAGS: frozenset[str] = frozenset({
+    "-p", "--password", "--passwd", "--pwd", "--pass",
+    "--token", "--access-token", "--auth-token", "--refresh-token",
+    "--api-key", "--apikey", "--api_key",
+    "--secret", "--client-secret", "--secret-key",
+    "--auth", "--bearer", "--private-key", "--connection-string", "--dsn",
+})
+
+_SECRET_INLINE_KV_RE = re.compile(
+    r"(?i)\b(password|passwd|pwd|token|access[_-]?token|api[_-]?key|apikey|secret|client[_-]?secret|"
+    r"authorization|bearer|private[_-]?key|connection[_-]?string)\s*([=:])\s*(\"[^\"]*\"|'[^']*'|[^\s,;]+)"
+)
+_AUTH_HEADER_RE = re.compile(r"(?i)(authorization\s*:\s*(?:bearer|basic|token)\s+)[^\s\"']+")
+_BEARER_VALUE_RE = re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._\-+/=]{8,}")
+_URL_CREDS_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]+:[^/\s@]+)(@)")
+_KNOWN_TOKEN_RE = re.compile(r"\b(?:AIza[0-9A-Za-z\-_]{20,}|gh[pousr]_[0-9A-Za-z]{20,}|sk-[0-9A-Za-z\-_]{16,}|AQ\.[0-9A-Za-z\-_]{20,})\b")
+
+
+def _redact_cmdline_tokens(tokens: list[str]) -> list[str]:
+    """Redact credential values following secret-bearing flags or embedded in arguments."""
+    redacted: list[str] = []
+    redact_next = False
+    for raw in tokens:
+        tok = str(raw)
+        if redact_next:
+            redacted.append("[REDACTED]")
+            redact_next = False
+            continue
+        low = tok.lower()
+        if low in _SECRET_FLAGS:
+            redacted.append(tok)
+            redact_next = True
+            continue
+        # Handle --flag=value / /password:value forms
+        eq_idx = tok.find("=")
+        if eq_idx > 0 and tok[:eq_idx].lower() in _SECRET_FLAGS:
+            redacted.append(f"{tok[:eq_idx]}=[REDACTED]")
+            continue
+        redacted.append(tok)
+    return redacted
+
+
 def _sanitize_cmdline(cmdline: Any, max_len: int = 160) -> str:
-    """Produce a bounded, non-PII summary of executable arguments."""
+    """Produce a bounded, credential-redacted summary of executable arguments."""
     if not cmdline:
         return ""
     if isinstance(cmdline, (list, tuple)):
-        parts = [str(part) for part in cmdline[:8]]
+        parts = _redact_cmdline_tokens([str(part) for part in cmdline[:12]])
         text = " ".join(parts)
     else:
-        text = str(cmdline)
+        parts = _redact_cmdline_tokens(str(cmdline).split()[:12])
+        text = " ".join(parts)
+
+    text = _URL_CREDS_RE.sub(r"\1[REDACTED]\3", text)
+    text = _AUTH_HEADER_RE.sub(r"\1[REDACTED]", text)
+    text = _SECRET_INLINE_KV_RE.sub(r"\1\2[REDACTED]", text)
+    text = _BEARER_VALUE_RE.sub(r"\1 [REDACTED]", text)
+    text = _KNOWN_TOKEN_RE.sub("[REDACTED]", text)
     return text[:max_len]
 
 

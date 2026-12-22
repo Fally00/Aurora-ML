@@ -149,11 +149,17 @@ class DefenseEngine:
         )
 
         self._poll_every = max(1, poll_subsystems_every_n_ticks)
-        self._queue: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=max(16, queue_maxsize))
+        # Priority-aware bounded queues: Priority 1 security alerts are isolated from
+        # Priority 2 periodic snapshots so telemetry bursts can never drop security alerts.
+        self._alert_queue: queue.Queue[Alert] = queue.Queue(maxsize=max(64, queue_maxsize))
+        self._snapshot_queue: queue.Queue[SystemSnapshotV2] = queue.Queue(maxsize=max(16, queue_maxsize))
+        self._queue_cond = threading.Condition()
+        self._lifecycle_lock = threading.Lock()
         self._stop = threading.Event()
         self._worker: Optional[threading.Thread] = None
         self._state_lock = threading.Lock()
-        self._dropped_events = 0
+        self._dropped_security_events = 0
+        self._dropped_snapshot_events = 0
         self._tick_count = 0
         self._last_profile_save = time.monotonic()
         self._last_processes: list[ProcessRecord] = []
@@ -176,50 +182,89 @@ class DefenseEngine:
         return self._worker is not None and self._worker.is_alive()
 
     @property
+    def dropped_security_events(self) -> int:
+        return self._dropped_security_events
+
+    @property
+    def dropped_snapshot_events(self) -> int:
+        return self._dropped_snapshot_events
+
+    @property
     def dropped_events(self) -> int:
-        return self._dropped_events
+        return self._dropped_security_events + self._dropped_snapshot_events
 
     @property
     def health(self) -> ComponentHealth:
         snap = self._health.snapshot()
-        snap.details["queue_depth"] = self._queue.qsize()
-        snap.details["dropped_events"] = self._dropped_events
+        snap.details["queue_depth"] = self._alert_queue.qsize() + self._snapshot_queue.qsize()
+        snap.details["security_queue_depth"] = self._alert_queue.qsize()
+        snap.details["snapshot_queue_depth"] = self._snapshot_queue.qsize()
+        snap.details["dropped_events"] = self.dropped_events
+        snap.details["dropped_security_events"] = self._dropped_security_events
+        snap.details["dropped_snapshot_events"] = self._dropped_snapshot_events
         return snap
 
     def submit_snapshot(self, snapshot: SystemSnapshotV2) -> bool:
-        """Non-blocking submission from collector_v2 thread."""
-        return self._enqueue(("snapshot", snapshot))
-
-    def submit_alert(self, alert: Alert) -> bool:
-        """Non-blocking submission from FileMonitor / EventLog worker."""
-        return self._enqueue(("alert", alert))
-
-    def _enqueue(self, item: tuple[str, Any]) -> bool:
+        """Non-blocking Priority 2 submission from collector_v2 thread."""
         try:
-            self._queue.put_nowait(item)
+            self._snapshot_queue.put_nowait(snapshot)
+            with self._queue_cond:
+                self._queue_cond.notify()
             return True
         except queue.Full:
-            self._dropped_events += 1
+            self._dropped_snapshot_events += 1
             self._health.record_degraded(
-                "Defense engine queue full; dropping event",
+                "Defense engine snapshot queue full; dropping telemetry snapshot",
                 recoverable=True,
-                dropped_events=self._dropped_events,
+                dropped_snapshot_events=self._dropped_snapshot_events,
+                dropped_events=self.dropped_events,
+            )
+            return False
+
+    def submit_alert(self, alert: Alert) -> bool:
+        """Non-blocking Priority 1 submission from FileMonitor / EventLog worker."""
+        try:
+            self._alert_queue.put_nowait(alert)
+            with self._queue_cond:
+                self._queue_cond.notify()
+            return True
+        except queue.Full:
+            self._dropped_security_events += 1
+            LOGGER.error(
+                "DefenseEngine Priority-1 security alert queue full; dropped alert %s (total=%d)",
+                alert.title,
+                self._dropped_security_events,
+            )
+            self._health.record_degraded(
+                "Defense engine security alert queue full; security event lost",
+                recoverable=True,
+                dropped_security_events=self._dropped_security_events,
+                dropped_events=self.dropped_events,
             )
             return False
 
     def start(self) -> None:
-        if self.is_active:
-            return
-        self._stop.clear()
-        self._health.mark_starting(mode=self.response.mode)
-        self._worker = threading.Thread(target=self._run_loop, name="aurora-defense-engine", daemon=True)
-        self._worker.start()
+        with self._lifecycle_lock:
+            if self._worker is not None and self._worker.is_alive():
+                return
+            self._stop.clear()
+            self._health.mark_starting(mode=self.response.mode)
+            self._worker = threading.Thread(target=self._run_loop, name="aurora-defense-engine", daemon=True)
+            self._worker.start()
 
     def stop(self, timeout: float = 5.0) -> None:
-        self._stop.set()
-        if self._worker is not None:
-            self._worker.join(timeout=timeout)
-            self._worker = None
+        with self._lifecycle_lock:
+            self._stop.set()
+            with self._queue_cond:
+                self._queue_cond.notify_all()
+            worker = self._worker
+            if worker is not None:
+                worker.join(timeout=timeout)
+                if worker.is_alive():
+                    err = TimeoutError(f"DefenseEngine worker thread failed to stop within {timeout:.1f}s")
+                    self._health.record_error(err, recoverable=False)
+                    raise err
+                self._worker = None
         try:
             self.profiles.save()
         except Exception as exc:
@@ -231,20 +276,52 @@ class DefenseEngine:
         self.workload_engine.set_ml_model(self.ml.workload_model)
         return loaded
 
+    def _dequeue_next(self, timeout: float = 0.2) -> Optional[tuple[str, Any]]:
+        """Always dequeue Priority 1 security alerts before Priority 2 telemetry snapshots."""
+        try:
+            return ("alert", self._alert_queue.get_nowait())
+        except queue.Empty:
+            pass
+        try:
+            return ("snapshot", self._snapshot_queue.get_nowait())
+        except queue.Empty:
+            pass
+
+        with self._queue_cond:
+            if (
+                self._alert_queue.empty()
+                and self._snapshot_queue.empty()
+                and not self._stop.is_set()
+            ):
+                self._queue_cond.wait(timeout=timeout)
+
+        try:
+            return ("alert", self._alert_queue.get_nowait())
+        except queue.Empty:
+            pass
+        try:
+            return ("snapshot", self._snapshot_queue.get_nowait())
+        except queue.Empty:
+            return None
+
     def _run_loop(self) -> None:
         try:
-            while not self._stop.is_set() or not self._queue.empty():
-                try:
-                    kind, payload = self._queue.get(timeout=0.2)
-                except queue.Empty:
+            while (
+                not self._stop.is_set()
+                or not self._alert_queue.empty()
+                or not self._snapshot_queue.empty()
+            ):
+                item = self._dequeue_next(timeout=0.2)
+                if item is None:
                     if not self._stop.is_set():
                         self.response.expire_timed_actions()
                     continue
+                kind, payload = item
                 try:
-                    if kind == "snapshot":
-                        self.process_snapshot(payload)
-                    elif kind == "alert":
+                    if kind == "alert":
                         self.process_alert(payload)
+                    elif kind == "snapshot":
+                        self.process_snapshot(payload)
                 except Exception as exc:
                     LOGGER.exception("DefenseEngine failed processing %s event", kind)
                     self._health.record_error(exc, recoverable=True)
@@ -454,8 +531,8 @@ class DefenseEngine:
             baseline_summary=self.profiles.summary(),
             health_summary=health_map,
             overall_health=reg.overall_state(),
-            queue_depth=self._queue.qsize(),
-            dropped_events=self._dropped_events,
+            queue_depth=self._alert_queue.qsize() + self._snapshot_queue.qsize(),
+            dropped_events=self.dropped_events,
             latest_inference_ms=ml.inference_latency_ms if ml else 0.0,
             latest_combined_score=ml.combined_score if ml else 0.0,
             active_processes_count=proc_cnt,

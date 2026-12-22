@@ -61,11 +61,15 @@ class ResponseEngine:
         self._storage = storage
         self._incidents = incidents
         self.policy = policy or SafetyPolicy()
-        self.executor = executor or ActionExecutor(vault=QuarantineVault(quarantine_dir))
+        self.executor = executor or ActionExecutor(
+            vault=QuarantineVault(quarantine_dir, policy=self.policy),
+            policy=self.policy,
+        )
         self.audit = audit_log or AuditLog(audit_log_path)
         self._mode_config_path = Path(mode_config_path)
         self._emergency_file = Path(emergency_disable_path)
         self._lock = threading.Lock()
+        self._exec_lock = threading.RLock()
         self._mode: OperatingMode = mode
         self._emergency_disabled: bool = self._emergency_file.exists()
         self._init_schema()
@@ -132,29 +136,33 @@ class ResponseEngine:
         return self._mode
 
     def emergency_disable(self, *, actor: str = "operator", revert_active: bool = False) -> int:
-        """Immediately halt all autonomous actions, force OBSERVE, and cancel pending approvals."""
-        with self._lock:
-            self._emergency_disabled = True
-            self._mode = "OBSERVE"
-            self._save_mode()
-            try:
-                self._emergency_file.parent.mkdir(parents=True, exist_ok=True)
-                self._emergency_file.write_text("EMERGENCY_DISABLED\n", encoding="utf-8")
-            except OSError as exc:
-                LOGGER.warning("Could not write emergency disable marker: %s", exc)
+        """Immediately halt all autonomous actions, force OBSERVE, and cancel ALL pending approvals."""
+        with self._exec_lock:
+            with self._lock:
+                self._emergency_disabled = True
+                self._mode = "OBSERVE"
+                self._save_mode()
+                try:
+                    self._emergency_file.parent.mkdir(parents=True, exist_ok=True)
+                    self._emergency_file.write_text("EMERGENCY_DISABLED\n", encoding="utf-8")
+                except OSError as exc:
+                    LOGGER.warning("Could not write emergency disable marker: %s", exc)
 
-        cancelled = 0
-        for rec in self.list_actions(limit=200):
-            if rec.status == "pending":
+            # Cancel EVERY pending action in the database (no 200-row cap!).
+            cancelled = 0
+            for rec in self._list_actions_by_status("pending"):
                 rec.status = "cancelled"
+                rec.error = "cancelled by emergency disable"
                 self._save_action(rec)
                 self._incidents.update_response_status(rec.incident_id, "abstained")
                 cancelled += 1
-            elif revert_active and rec.status == "executed":
-                try:
-                    self.undo_action(rec.action_id, actor=actor)
-                except Exception as exc:
-                    LOGGER.warning("Could not revert action %s during emergency disable: %s", rec.action_id, exc)
+
+            if revert_active:
+                for rec in self._list_actions_by_status("executed"):
+                    try:
+                        self.undo_action(rec.action_id, actor=actor)
+                    except Exception as exc:
+                        LOGGER.warning("Could not revert action %s during emergency disable: %s", rec.action_id, exc)
 
         self.audit.append(
             event_type="emergency_disable",
@@ -353,44 +361,79 @@ class ResponseEngine:
 
     def approve_action(self, action_id_or_incident_id: str, *, actor: str = "operator") -> ActionRecord:
         """Explicitly approve and execute a pending ASSIST/downgraded action."""
-        record = self.get_action(action_id_or_incident_id)
-        if record is None:
-            # Also accept incident_id for convenience.
-            matches = [
-                a for a in self.list_actions(limit=200)
-                if a.incident_id == action_id_or_incident_id and a.status == "pending"
-            ]
-            if not matches:
-                raise KeyError(f"No pending action found for {action_id_or_incident_id!r}")
-            record = matches[0]
-        if record.status != "pending":
-            raise ValueError(f"Action {record.action_id} is {record.status}, not pending")
+        with self._exec_lock:
+            # Mandatory execution precondition: NEVER bypass emergency disable during approval!
+            if self.emergency_disabled:
+                msg = "Emergency autonomous disable is active; approval execution blocked."
+                self.audit.append(
+                    event_type="deny",
+                    mode="OBSERVE",
+                    actor=actor,
+                    action_id=action_id_or_incident_id,
+                    summary=msg,
+                )
+                raise PermissionError(msg)
 
-        incident = self._incidents.get_incident(record.incident_id)
-        if incident is not None:
-            # Re-verify hard safety allowlists even on explicit approval!
+            record = self.get_action(action_id_or_incident_id)
+            if record is None:
+                # Also accept incident_id for convenience (searches all pending actions).
+                matches = [
+                    a for a in self._list_actions_by_status("pending")
+                    if a.incident_id == action_id_or_incident_id
+                ]
+                if not matches:
+                    raise KeyError(f"No pending action found for {action_id_or_incident_id!r}")
+                record = matches[0]
+            if record.status != "pending":
+                raise ValueError(f"Action {record.action_id} is {record.status}, not pending")
+
+            # ALWAYS validate the exact ActionRecord action_type + target (never rely on
+            # incident.recommended_response which could differ or be absent!).
+            stored_inc = self._incidents.get_incident(record.incident_id)
+            default_src = "file_monitor" if record.action_type == "quarantine_file" else "process_behavior"
+            validation_inc = Incident(
+                id=record.incident_id,
+                title=stored_inc.title if stored_inc is not None else f"Approved {record.action_type}",
+                severity=stored_inc.severity if stored_inc is not None else "warning",
+                confidence=(
+                    max(stored_inc.confidence, self.policy.assist_confidence_threshold)
+                    if stored_inc is not None
+                    else self.policy.assist_confidence_threshold
+                ),
+                sources=(list(stored_inc.sources) if (stored_inc is not None and stored_inc.sources) else [default_src]),
+                process_info=dict(stored_inc.process_info) if stored_inc is not None else {},
+                related_files=list(stored_inc.related_files) if stored_inc is not None else [],
+                related_network=list(stored_inc.related_network) if stored_inc is not None else [],
+                recommended_response={
+                    "action_type": record.action_type,
+                    "target": dict(record.target),
+                    "reason": record.justification,
+                },
+                evidence_snapshot=dict(record.evidence_snapshot),
+            )
             decision = self.policy.evaluate(
-                incident,
+                validation_inc,
                 mode="ASSIST",
-                emergency_disabled=False,
+                emergency_disabled=self.emergency_disabled,
                 explicit_approval=True,
             )
-            if decision.outcome == "deny":
-                record.status = "denied"
+            if decision.outcome in {"deny", "abstain"}:
+                record.status = "denied" if decision.outcome == "deny" else "cancelled"
                 record.error = decision.reason
                 self._save_action(record)
                 self.audit.append(
-                    event_type="deny",
+                    event_type="deny" if decision.outcome == "deny" else "abstain",
                     mode=self.mode,
                     actor=actor,
                     incident_id=record.incident_id,
                     action_id=record.action_id,
                     action_type=record.action_type,
                     summary=decision.reason,
+                    details={"target": record.target, "checks_failed": decision.checks_failed},
                 )
                 raise PermissionError(decision.reason)
 
-        return self._execute_and_record(record, actor=actor)
+            return self._execute_and_record(record, actor=actor)
 
     def reject_action(self, action_id: str, *, actor: str = "operator") -> ActionRecord:
         record = self.get_action(action_id)
@@ -460,39 +503,56 @@ class ResponseEngine:
         return reverted
 
     def _execute_and_record(self, record: ActionRecord, *, actor: str) -> ActionRecord:
-        # Persist the pre-action record + evidence snapshot BEFORE executing host action.
-        self._save_action(record)
-        try:
-            self.executor.execute(record)
-        except Exception as exc:
-            record.status = "failed"
-            record.error = str(exc)
+        with self._exec_lock:
+            if self.emergency_disabled:
+                msg = "Emergency autonomous disable is active; execution aborted."
+                record.status = "cancelled"
+                record.error = msg
+                self._save_action(record)
+                self.audit.append(
+                    event_type="deny",
+                    mode="OBSERVE",
+                    actor=actor,
+                    incident_id=record.incident_id,
+                    action_id=record.action_id,
+                    action_type=record.action_type,
+                    summary=msg,
+                )
+                return record
+
+            # Persist the pre-action record + evidence snapshot BEFORE executing host action.
             self._save_action(record)
+            try:
+                self.executor.execute(record)
+            except Exception as exc:
+                record.status = "failed"
+                record.error = str(exc)
+                self._save_action(record)
+                self.audit.append(
+                    event_type="error",
+                    mode=self.mode,
+                    actor=actor,
+                    incident_id=record.incident_id,
+                    action_id=record.action_id,
+                    action_type=record.action_type,
+                    summary=f"Execution failed: {exc}",
+                    details={"target": record.target},
+                )
+                return record
+
+            self._save_action(record)
+            self._incidents.update_response_status(record.incident_id, "executed")
             self.audit.append(
-                event_type="error",
+                event_type="execute",
                 mode=self.mode,
                 actor=actor,
                 incident_id=record.incident_id,
                 action_id=record.action_id,
                 action_type=record.action_type,
-                summary=f"Execution failed: {exc}",
-                details={"target": record.target},
+                summary=f"Executed reversible {record.action_type}: {record.justification}",
+                details={"target": record.target, "undo_metadata": record.undo_metadata},
             )
             return record
-
-        self._save_action(record)
-        self._incidents.update_response_status(record.incident_id, "executed")
-        self.audit.append(
-            event_type="execute",
-            mode=self.mode,
-            actor=actor,
-            incident_id=record.incident_id,
-            action_id=record.action_id,
-            action_type=record.action_type,
-            summary=f"Executed reversible {record.action_type}: {record.justification}",
-            details={"target": record.target, "undo_metadata": record.undo_metadata},
-        )
-        return record
 
     def _find_open_action(self, incident_id: str, action_type: str) -> Optional[ActionRecord]:
         row = self._storage.connection().execute(
@@ -547,6 +607,13 @@ class ResponseEngine:
     def list_actions(self, limit: int = 100) -> list[ActionRecord]:
         rows = self._storage.connection().execute(
             "SELECT * FROM response_actions ORDER BY created_at DESC LIMIT ?", (max(0, limit),)
+        ).fetchall()
+        return [self._row_to_action(row) for row in rows]
+
+    def _list_actions_by_status(self, status: str) -> list[ActionRecord]:
+        rows = self._storage.connection().execute(
+            "SELECT * FROM response_actions WHERE status = ? ORDER BY created_at DESC",
+            (status,),
         ).fetchall()
         return [self._row_to_action(row) for row in rows]
 
