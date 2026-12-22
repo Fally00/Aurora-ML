@@ -50,7 +50,7 @@ jobs:
         run: python -m pytest tests/ -q
 
   package:
-    name: Windows One-File Build & Smoke Test
+    name: Windows Bundle Build & Smoke Test
     needs: [quality, test-windows]
     runs-on: windows-latest
     steps:
@@ -60,20 +60,23 @@ jobs:
           python-version: "3.12"
       # Install only production dependencies + PyInstaller (never training deps).
       - run: pip install -r requirements.txt pyinstaller==6.22.3
-      - name: Build Aurora.exe
+      - name: Build Aurora bundle
         shell: pwsh
         run: |
           .\build_aurora.ps1
-          if (-not (Test-Path "dist\Aurora.exe")) {
-            throw "Aurora.exe was not created"
+          if (-not (Test-Path "dist\Aurora\Aurora.exe")) {
+            throw "dist\Aurora\Aurora.exe was not created"
           }
-      - name: Smoke test Aurora.exe
+          if (-not (Test-Path "dist\Aurora\aurora-cli.exe")) {
+            throw "dist\Aurora\aurora-cli.exe was not created"
+          }
+      - name: Smoke test aurora-cli.exe
         shell: pwsh
         run: |
-          .\dist\Aurora.exe --help
+          .\dist\Aurora\aurora-cli.exe --help
           if ($LASTEXITCODE -ne 0) {
-            throw "Aurora.exe --help exited with $LASTEXITCODE"
+            throw "aurora-cli.exe --help exited with $LASTEXITCODE"
           }
       - name: Record build SHA-256
         shell: pwsh
-        run: Get-FileHash dist\Aurora.exe -Algorithm SHA256
+        run: Get-FileHash dist\Aurora\Aurora.exe, dist\Aurora\aurora-cli.exe -Algorithm SHA256

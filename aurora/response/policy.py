@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import ntpath
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -114,7 +115,10 @@ class SafetyPolicy:
 
     @staticmethod
     def _norm(path: str) -> str:
-        return os.path.normcase(os.path.abspath(path)).lower().replace("/", "\\")
+        raw = path.strip()
+        if len(raw) >= 2 and raw[1] == ":" and raw[0].isalpha():
+            return ntpath.normpath(raw.replace("/", "\\")).lower()
+        return os.path.normcase(os.path.abspath(raw)).lower().replace("/", "\\")
 
     def is_protected_process(self, *, pid: Optional[int] = None, name: str = "", exe_path: str = "") -> tuple[bool, str]:
         if pid is not None and (pid <= 4 or pid == self.own_pid):
