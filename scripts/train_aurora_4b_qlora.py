@@ -69,7 +69,7 @@ class QLoRAConfig:
     learning_rate: float = 2e-4
     batch_size: int = 1
     grad_accum_steps: int = 8
-    warmup_ratio: float = 0.05
+    warmup_steps: int = 15
     seed: int = 42
 
 
@@ -248,7 +248,7 @@ def run_train(dataset_dir: Path, output_dir: Path, cfg: QLoRAConfig) -> dict[str
         per_device_eval_batch_size=1,
         gradient_accumulation_steps=cfg.grad_accum_steps,
         learning_rate=cfg.learning_rate,
-        warmup_ratio=cfg.warmup_ratio,
+        warmup_steps=cfg.warmup_steps,
         lr_scheduler_type="cosine",
         logging_steps=10,
         eval_strategy="epoch",
