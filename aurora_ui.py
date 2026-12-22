@@ -290,7 +290,7 @@ def format_alert_title(alert: Alert, width: int = 52) -> str:
     """Include short target filename when present so file alerts are immediately clear."""
     path = alert.signals.get("path") if isinstance(alert.signals, dict) else None
     if path:
-        name = os.path.basename(str(path))
+        name = str(path).replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
         if name and name not in alert.title:
             return ellipsize(f"{alert.title}: {name}", width)
     return ellipsize(alert.title, width)
