@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 import re
 import json
 import sqlite3
@@ -184,6 +185,11 @@ class MetricsDB:
         )
         conn.commit()
         conn.close()
+        if os.name != "nt" and os.path.exists(self.db_path):
+            try:
+                os.chmod(self.db_path, 0o600)
+            except OSError:
+                pass
 
     def _get_today_table(self) -> str:
         """Get today's daily table name, creating it if needed."""
@@ -468,9 +474,10 @@ class MetricsDB:
         ).fetchall()
         return [dict(row) for row in rows]
 
-    def prune_old_data(self) -> int:
-        """Drop daily tables older than RETENTION_DAYS. Returns number of tables dropped."""
+    def prune_old_data(self, *, cmdline_retention_hours: float = 24.0) -> int:
+        """Drop daily tables & alerts older than RETENTION_DAYS and scrub expired cmdline summaries."""
         cutoff = date.fromordinal(date.today().toordinal() - RETENTION_DAYS)
+        cutoff_iso = datetime.combine(cutoff, datetime.min.time()).isoformat()
         conn = self._get_conn()
         dropped = 0
         for table in list_metric_tables(conn):
@@ -478,6 +485,34 @@ class MetricsDB:
             if table_date < cutoff:
                 conn.execute(f'DROP TABLE "{_validated_table(table)}"')
                 dropped += 1
+        # Enforce retention on alerts & file observations too.
+        conn.execute("DELETE FROM alerts WHERE timestamp < ? AND marked_normal = 0", (cutoff_iso,))
+        conn.execute("DELETE FROM file_observations WHERE observed_at < ?", (cutoff_iso,))
+
+        # Scrub potentially sensitive command-line summaries from aged incidents (> 24h)
+        # while retaining forensic hashes, PIDs, rules, and explanations.
+        has_inc = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='incidents'"
+        ).fetchone()
+        if has_inc is not None:
+            cmd_cutoff = datetime.fromtimestamp(
+                time.time() - max(0.0, cmdline_retention_hours) * 3600.0
+            ).astimezone().isoformat()
+            rows = conn.execute(
+                "SELECT id, process_info_json FROM incidents WHERE updated_at < ?",
+                (cmd_cutoff,),
+            ).fetchall()
+            for row in rows:
+                try:
+                    pinfo = json.loads(row["process_info_json"] or "{}")
+                except ValueError:
+                    continue
+                if isinstance(pinfo, dict) and pinfo.get("cmdline_summary"):
+                    pinfo["cmdline_summary"] = "[EXPIRED]"
+                    conn.execute(
+                        "UPDATE incidents SET process_info_json = ? WHERE id = ?",
+                        (json.dumps(pinfo, ensure_ascii=False), row["id"]),
+                    )
         conn.commit()
         return dropped
 

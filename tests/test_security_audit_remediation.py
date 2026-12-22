@@ -387,3 +387,121 @@ class TestFinding07And09CmdlineRedactionAndBaselineTrust:
         assert store.get_profile("idle").metrics["cpu_pct"].ewma_mean > orig_mean
         assert store.rollback_to_snapshot("idle") is True
         assert abs(store.get_profile("idle").metrics["cpu_pct"].ewma_mean - orig_mean) < 0.01
+
+
+class TestSecondReviewUndoSerializationAndRetention:
+    def test_emergency_revert_resumes_processes_but_keeps_quarantined_files_vaulted(self, tmp_path: Path) -> None:
+        proc = _FakeProc(pid=8080, name="evil.exe", exe_path=str(tmp_path / "Temp" / "evil.exe"), create_time=1234.0)
+        db, _mgr, resp = _make_response_engine(tmp_path, process_factory=lambda _pid: proc)
+        try:
+            # 1. Suspend process via ASSIST -> approve
+            _, rec_proc = resp.propose_action(
+                incident_id="inc-rev-1",
+                action_type="suspend_process",
+                target={"pid": 8080, "name": "evil.exe", "exe_path": str(tmp_path / "Temp" / "evil.exe"), "create_time": 1234.0},
+                justification="suspend test",
+            )
+            assert rec_proc is not None
+            resp.approve_action(rec_proc.action_id)
+            assert proc.suspended is True
+
+            # 2. Quarantine malicious file via ASSIST -> approve
+            mal_file = tmp_path / "Temp" / "payload.exe"
+            mal_file.parent.mkdir(exist_ok=True)
+            mal_file.write_bytes(b"SUSPICIOUS_BYTES")
+            _, rec_file = resp.propose_action(
+                incident_id="inc-rev-2",
+                action_type="quarantine_file",
+                target={"path": str(mal_file)},
+                justification="quarantine test",
+            )
+            assert rec_file is not None
+            resp.approve_action(rec_file.action_id)
+            assert not mal_file.exists()
+
+            # 3. Emergency disable with revert_active=True MUST resume process,
+            #    but MUST keep quarantined file safely in the vault (not re-exposed)!
+            resp.emergency_disable(actor="operator", revert_active=True)
+            assert proc.resumed is True
+            assert not mal_file.exists(), "Quarantined file must NOT be auto-restored on panic"
+            assert resp.get_action(rec_proc.action_id).status == "reverted"  # type: ignore[union-attr]
+            assert resp.get_action(rec_file.action_id).status == "executed"  # type: ignore[union-attr]
+        finally:
+            db.close_all()
+
+    def test_concurrent_undo_is_serialized_and_never_double_resumes(self, tmp_path: Path) -> None:
+        resume_calls = {"n": 0}
+
+        class _SlowResumeProc(_FakeProc):
+            def resume(self) -> None:
+                time.sleep(0.05)
+                resume_calls["n"] += 1
+                self.resumed = True
+
+        proc = _SlowResumeProc(pid=9090, name="evil.exe", exe_path=str(tmp_path / "evil.exe"), create_time=2222.0)
+        db, _mgr, resp = _make_response_engine(tmp_path, process_factory=lambda _pid: proc)
+        try:
+            _, rec = resp.propose_action(
+                incident_id="inc-conc-undo",
+                action_type="suspend_process",
+                target={"pid": 9090, "name": "evil.exe", "exe_path": str(tmp_path / "evil.exe"), "create_time": 2222.0},
+                justification="test",
+            )
+            assert rec is not None
+            resp.approve_action(rec.action_id)
+
+            outcomes: list[str] = []
+
+            def worker() -> None:
+                try:
+                    resp.undo_action(rec.action_id, actor="operator")
+                    outcomes.append("ok")
+                except ValueError:
+                    outcomes.append("already_reverted")
+
+            t1 = threading.Thread(target=worker)
+            t2 = threading.Thread(target=worker)
+            t1.start()
+            t2.start()
+            t1.join(timeout=3.0)
+            t2.join(timeout=3.0)
+
+            assert sorted(outcomes) == ["already_reverted", "ok"]
+            assert resume_calls["n"] == 1
+        finally:
+            db.close_all()
+
+    def test_prune_old_data_scrubs_expired_incident_cmdline_summaries(self, tmp_path: Path) -> None:
+        db = MetricsDB(str(tmp_path / "retention.db"))
+        try:
+            mgr = IncidentManager(db)
+            inc = mgr.ingest_signals([
+                DetectionSignal(
+                    source="process_behavior",
+                    rule_id="proc_unusual_location",
+                    title="Temp executable started",
+                    description="started",
+                    severity="warning",
+                    confidence=0.70,
+                    workload="idle",
+                    pid=7777,
+                    process_name="tool.exe",
+                    exe_path=str(tmp_path / "Temp" / "tool.exe"),
+                    evidence={"cmdline_summary": "tool.exe --custom-opaque-arg xyz123"},
+                )
+            ])[0]
+            # Backdate incident updated_at beyond 24h retention
+            db.connection().execute(
+                "UPDATE incidents SET updated_at = '2025-01-01T00:00:00+00:00' WHERE id = ?",
+                (inc.id,),
+            )
+            db.connection().commit()
+
+            db.prune_old_data(cmdline_retention_hours=24.0)
+            reloaded = mgr.get_incident(inc.id)
+            assert reloaded is not None
+            assert reloaded.process_info.get("cmdline_summary") == "[EXPIRED]"
+            # Forensic non-sensitive metadata preserved
+            assert reloaded.process_info.get("name") == "tool.exe"
+        finally:
+            db.close_all()

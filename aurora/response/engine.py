@@ -19,6 +19,15 @@ from config import AUDIT_LOG_PATH, AUTONOMY_CONFIG_PATH, EMERGENCY_DISABLE_FILE,
 
 LOGGER = logging.getLogger(__name__)
 
+# Actions automatically reverted during emergency_disable(revert_active=True) to
+# restore system availability immediately. `quarantine_file` is intentionally excluded
+# so panic mode never automatically releases a potentially malicious file back onto disk
+# unless the operator explicitly passes include_quarantine=True or runs undo_action().
+EMERGENCY_AUTO_REVERT_ACTIONS: frozenset[str] = frozenset({
+    "suspend_process",
+    "block_endpoint",
+})
+
 RESPONSE_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS response_actions (
     action_id TEXT PRIMARY KEY,
@@ -70,6 +79,8 @@ class ResponseEngine:
         self._emergency_file = Path(emergency_disable_path)
         self._lock = threading.Lock()
         self._exec_lock = threading.RLock()
+        self._action_locks_guard = threading.Lock()
+        self._action_locks: dict[str, threading.RLock] = {}
         self._mode: OperatingMode = mode
         self._emergency_disabled: bool = self._emergency_file.exists()
         self._init_schema()
@@ -135,8 +146,30 @@ class ResponseEngine:
         )
         return self._mode
 
-    def emergency_disable(self, *, actor: str = "operator", revert_active: bool = False) -> int:
-        """Immediately halt all autonomous actions, force OBSERVE, and cancel ALL pending approvals."""
+    def _action_lock(self, action_id: str) -> threading.RLock:
+        """Return a per-action reentrant lock to serialize state transitions for one action."""
+        with self._action_locks_guard:
+            lock = self._action_locks.get(action_id)
+            if lock is None:
+                lock = threading.RLock()
+                self._action_locks[action_id] = lock
+            return lock
+
+    def emergency_disable(
+        self,
+        *,
+        actor: str = "operator",
+        revert_active: bool = False,
+        include_quarantine: bool = False,
+    ) -> int:
+        """Immediately halt all autonomous actions, force OBSERVE, and cancel ALL pending approvals.
+
+        When ``revert_active=True``, automatically reverts active availability-impacting
+        containment (``suspend_process``, ``block_endpoint``) while keeping quarantined
+        files safely vaulted unless ``include_quarantine=True`` is explicitly requested.
+        """
+        reverted_ids: list[str] = []
+        retained_quarantines: list[str] = []
         with self._exec_lock:
             with self._lock:
                 self._emergency_disabled = True
@@ -151,16 +184,29 @@ class ResponseEngine:
             # Cancel EVERY pending action in the database (no 200-row cap!).
             cancelled = 0
             for rec in self._list_actions_by_status("pending"):
-                rec.status = "cancelled"
-                rec.error = "cancelled by emergency disable"
-                self._save_action(rec)
-                self._incidents.update_response_status(rec.incident_id, "abstained")
-                cancelled += 1
+                with self._action_lock(rec.action_id):
+                    fresh = self.get_action(rec.action_id)
+                    if fresh is None or fresh.status != "pending":
+                        continue
+                    fresh.status = "cancelled"
+                    fresh.error = "cancelled by emergency disable"
+                    self._save_action(fresh)
+                    self._incidents.update_response_status(fresh.incident_id, "abstained")
+                    cancelled += 1
 
             if revert_active:
+                allowed_revert = (
+                    EMERGENCY_AUTO_REVERT_ACTIONS | {"quarantine_file"}
+                    if include_quarantine
+                    else EMERGENCY_AUTO_REVERT_ACTIONS
+                )
                 for rec in self._list_actions_by_status("executed"):
+                    if rec.action_type not in allowed_revert:
+                        retained_quarantines.append(rec.action_id)
+                        continue
                     try:
                         self.undo_action(rec.action_id, actor=actor)
+                        reverted_ids.append(rec.action_id)
                     except Exception as exc:
                         LOGGER.warning("Could not revert action %s during emergency disable: %s", rec.action_id, exc)
 
@@ -168,8 +214,17 @@ class ResponseEngine:
             event_type="emergency_disable",
             mode="OBSERVE",
             actor=actor,
-            summary=f"Emergency disable engaged (cancelled {cancelled} pending actions)",
-            details={"cancelled_pending": cancelled, "revert_active": revert_active},
+            summary=(
+                f"Emergency disable engaged (cancelled {cancelled} pending, "
+                f"reverted {len(reverted_ids)} active, retained {len(retained_quarantines)} quarantined)"
+            ),
+            details={
+                "cancelled_pending": cancelled,
+                "revert_active": revert_active,
+                "include_quarantine": include_quarantine,
+                "reverted_actions": reverted_ids,
+                "retained_quarantines": retained_quarantines,
+            },
         )
         return cancelled
 
@@ -387,107 +442,117 @@ class ResponseEngine:
             if record.status != "pending":
                 raise ValueError(f"Action {record.action_id} is {record.status}, not pending")
 
-            # ALWAYS validate the exact ActionRecord action_type + target (never rely on
-            # incident.recommended_response which could differ or be absent!).
-            stored_inc = self._incidents.get_incident(record.incident_id)
-            default_src = "file_monitor" if record.action_type == "quarantine_file" else "process_behavior"
-            validation_inc = Incident(
-                id=record.incident_id,
-                title=stored_inc.title if stored_inc is not None else f"Approved {record.action_type}",
-                severity=stored_inc.severity if stored_inc is not None else "warning",
-                confidence=(
-                    max(stored_inc.confidence, self.policy.assist_confidence_threshold)
-                    if stored_inc is not None
-                    else self.policy.assist_confidence_threshold
-                ),
-                sources=(list(stored_inc.sources) if (stored_inc is not None and stored_inc.sources) else [default_src]),
-                process_info=dict(stored_inc.process_info) if stored_inc is not None else {},
-                related_files=list(stored_inc.related_files) if stored_inc is not None else [],
-                related_network=list(stored_inc.related_network) if stored_inc is not None else [],
-                recommended_response={
-                    "action_type": record.action_type,
-                    "target": dict(record.target),
-                    "reason": record.justification,
-                },
-                evidence_snapshot=dict(record.evidence_snapshot),
-            )
-            decision = self.policy.evaluate(
-                validation_inc,
-                mode="ASSIST",
-                emergency_disabled=self.emergency_disabled,
-                explicit_approval=True,
-            )
-            if decision.outcome in {"deny", "abstain"}:
-                record.status = "denied" if decision.outcome == "deny" else "cancelled"
-                record.error = decision.reason
-                self._save_action(record)
-                self.audit.append(
-                    event_type="deny" if decision.outcome == "deny" else "abstain",
-                    mode=self.mode,
-                    actor=actor,
-                    incident_id=record.incident_id,
-                    action_id=record.action_id,
-                    action_type=record.action_type,
-                    summary=decision.reason,
-                    details={"target": record.target, "checks_failed": decision.checks_failed},
-                )
-                raise PermissionError(decision.reason)
+            with self._action_lock(record.action_id):
+                fresh = self.get_action(record.action_id)
+                if fresh is None or fresh.status != "pending":
+                    raise ValueError(f"Action {record.action_id} is no longer pending")
+                record = fresh
 
-            return self._execute_and_record(record, actor=actor)
+                # ALWAYS validate the exact ActionRecord action_type + target (never rely on
+                # incident.recommended_response which could differ or be absent!).
+                stored_inc = self._incidents.get_incident(record.incident_id)
+                default_src = "file_monitor" if record.action_type == "quarantine_file" else "process_behavior"
+                validation_inc = Incident(
+                    id=record.incident_id,
+                    title=stored_inc.title if stored_inc is not None else f"Approved {record.action_type}",
+                    severity=stored_inc.severity if stored_inc is not None else "warning",
+                    confidence=(
+                        max(stored_inc.confidence, self.policy.assist_confidence_threshold)
+                        if stored_inc is not None
+                        else self.policy.assist_confidence_threshold
+                    ),
+                    sources=(list(stored_inc.sources) if (stored_inc is not None and stored_inc.sources) else [default_src]),
+                    process_info=dict(stored_inc.process_info) if stored_inc is not None else {},
+                    related_files=list(stored_inc.related_files) if stored_inc is not None else [],
+                    related_network=list(stored_inc.related_network) if stored_inc is not None else [],
+                    recommended_response={
+                        "action_type": record.action_type,
+                        "target": dict(record.target),
+                        "reason": record.justification,
+                    },
+                    evidence_snapshot=dict(record.evidence_snapshot),
+                )
+                decision = self.policy.evaluate(
+                    validation_inc,
+                    mode="ASSIST",
+                    emergency_disabled=self.emergency_disabled,
+                    explicit_approval=True,
+                )
+                if decision.outcome in {"deny", "abstain"}:
+                    record.status = "denied" if decision.outcome == "deny" else "cancelled"
+                    record.error = decision.reason
+                    self._save_action(record)
+                    self.audit.append(
+                        event_type="deny" if decision.outcome == "deny" else "abstain",
+                        mode=self.mode,
+                        actor=actor,
+                        incident_id=record.incident_id,
+                        action_id=record.action_id,
+                        action_type=record.action_type,
+                        summary=decision.reason,
+                        details={"target": record.target, "checks_failed": decision.checks_failed},
+                    )
+                    raise PermissionError(decision.reason)
+
+                return self._execute_and_record(record, actor=actor)
 
     def reject_action(self, action_id: str, *, actor: str = "operator") -> ActionRecord:
-        record = self.get_action(action_id)
-        if record is None:
-            raise KeyError(f"Action {action_id!r} not found")
-        record.status = "cancelled"
-        self._save_action(record)
-        self._incidents.update_response_status(record.incident_id, "abstained")
-        self.audit.append(
-            event_type="abstain",
-            mode=self.mode,
-            actor=actor,
-            incident_id=record.incident_id,
-            action_id=record.action_id,
-            action_type=record.action_type,
-            summary="Operator rejected recommended action",
-        )
-        return record
-
-    def undo_action(self, action_id: str, *, actor: str = "operator") -> ActionRecord:
-        """One-command reversible undo for any executed containment action."""
-        record = self.get_action(action_id)
-        if record is None:
-            raise KeyError(f"Action {action_id!r} not found")
-        if record.status != "executed":
-            raise ValueError(f"Action {action_id} is {record.status} and cannot be undone")
-        try:
-            self.executor.undo(record)
-        except Exception as exc:
-            record.error = f"undo failed: {exc}"
+        with self._exec_lock, self._action_lock(action_id):
+            record = self.get_action(action_id)
+            if record is None:
+                raise KeyError(f"Action {action_id!r} not found")
+            if record.status != "pending":
+                raise ValueError(f"Action {action_id} is {record.status}, not pending")
+            record.status = "cancelled"
             self._save_action(record)
+            self._incidents.update_response_status(record.incident_id, "abstained")
             self.audit.append(
-                event_type="error",
+                event_type="abstain",
                 mode=self.mode,
                 actor=actor,
                 incident_id=record.incident_id,
                 action_id=record.action_id,
                 action_type=record.action_type,
-                summary=f"Undo failed: {exc}",
+                summary="Operator rejected recommended action",
             )
-            raise
-        self._save_action(record)
-        self._incidents.update_response_status(record.incident_id, "reverted")
-        self.audit.append(
-            event_type="undo",
-            mode=self.mode,
-            actor=actor,
-            incident_id=record.incident_id,
-            action_id=record.action_id,
-            action_type=record.action_type,
-            summary=f"Reverted {record.action_type} ({record.action_id})",
-            details={"undo_metadata": record.undo_metadata},
-        )
-        return record
+            return record
+
+    def undo_action(self, action_id: str, *, actor: str = "operator") -> ActionRecord:
+        """One-command serialized reversible undo for any executed containment action."""
+        with self._exec_lock, self._action_lock(action_id):
+            record = self.get_action(action_id)
+            if record is None:
+                raise KeyError(f"Action {action_id!r} not found")
+            if record.status != "executed":
+                raise ValueError(f"Action {action_id} is {record.status} and cannot be undone")
+            try:
+                self.executor.undo(record)
+            except Exception as exc:
+                record.error = f"undo failed: {exc}"
+                self._save_action(record)
+                self.audit.append(
+                    event_type="error",
+                    mode=self.mode,
+                    actor=actor,
+                    incident_id=record.incident_id,
+                    action_id=record.action_id,
+                    action_type=record.action_type,
+                    summary=f"Undo failed: {exc}",
+                )
+                raise
+            self._save_action(record)
+            self._incidents.update_response_status(record.incident_id, "reverted")
+            self.audit.append(
+                event_type="undo",
+                mode=self.mode,
+                actor=actor,
+                incident_id=record.incident_id,
+                action_id=record.action_id,
+                action_type=record.action_type,
+                summary=f"Reverted {record.action_type} ({record.action_id})",
+                details={"undo_metadata": record.undo_metadata},
+            )
+            return record
 
     def expire_timed_actions(self, *, now_epoch: Optional[float] = None) -> int:
         """Automatically revert temporary blocks whose TTL has elapsed."""

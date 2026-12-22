@@ -684,6 +684,11 @@ class AuroraIPCServer:
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.state_path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(self.info.to_dict(), indent=2), encoding="utf-8")
+        if os.name != "nt":
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
         os.replace(tmp, self.state_path)
 
         self._thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.25}, name="aurora-ipc", daemon=True)
