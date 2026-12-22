@@ -59,11 +59,23 @@ class MonitorConfig:
     executable_extensions: set[str]
     excluded_directory_names: set[str]
     excluded_path_fragments: list[str]
+    excluded_extensions: set[str] = None  # type: ignore[assignment]
+    excluded_filenames: set[str] = None  # type: ignore[assignment]
     burst_window_seconds: float = 2.0
     burst_threshold: int = 25
     max_batch_events: int = 2048
     event_queue_size: int = 4096
     cooldown_seconds: int = 60
+
+    def __post_init__(self) -> None:
+        if self.excluded_extensions is None:
+            self.excluded_extensions = {
+                ".tmp", ".temp", ".part", ".crdownload", ".download", ".partial",
+                ".bak", ".swp", ".swo", ".lck", ".lock", ".log", ".pyc", ".pyo",
+                ".db-wal", ".db-shm", ".db-journal", ".opdownload",
+            }
+        if self.excluded_filenames is None:
+            self.excluded_filenames = {"desktop.ini", "thumbs.db", ".ds_store", "iconcache.db"}
 
     @classmethod
     def from_file(cls, path: str | Path = DEFAULT_CONFIG_PATH) -> "MonitorConfig":
@@ -81,6 +93,16 @@ class MonitorConfig:
                 _resolve_exclusion_fragment(str(fragment))
                 for fragment in raw.get("excluded_path_fragments", [])
             ],
+            excluded_extensions=(
+                {str(x).strip().lower() for x in raw["excluded_extensions"]}
+                if "excluded_extensions" in raw
+                else None  # type: ignore[arg-type]
+            ),
+            excluded_filenames=(
+                {str(x).strip().lower() for x in raw["excluded_filenames"]}
+                if "excluded_filenames" in raw
+                else None  # type: ignore[arg-type]
+            ),
             burst_window_seconds=max(float(raw.get("burst_window_seconds", 2.0)), 0.05),
             burst_threshold=max(int(raw.get("burst_threshold", 25)), 2),
             max_batch_events=max(int(raw.get("max_batch_events", 2048)), 1),
@@ -135,15 +157,28 @@ def is_executable_path(path: str, config: MonitorConfig) -> bool:
 
 
 def is_excluded_path(path: str, config: MonitorConfig) -> bool:
-    """Apply configured exclusions while retaining ordinary temp executables."""
+    """Apply configured exclusions while retaining ordinary temp executables and critical files."""
+    if is_critical_path(path, config):
+        return False
     normalized = os.path.normcase(os.path.abspath(path)).lower()
     if any(fragment and fragment in normalized for fragment in config.excluded_path_fragments):
         return True
-    components = {part.strip().lower() for part in Path(normalized).parts}
+    p = Path(normalized)
+    components = {part.strip().lower() for part in p.parts}
     if components & config.excluded_directory_names:
         return True
+    fname = p.name.lower()
+    is_exec = is_executable_path(path, config)
+    if not is_exec and not is_startup_path(path, config):
+        # Ignore transient/atomic-save, Office lock (~$...), OS metadata, and DB WAL files
+        if fname in config.excluded_filenames or fname.startswith("~$") or fname.endswith("~"):
+            return True
+        if p.suffix.lower() in config.excluded_extensions or any(
+            fname.endswith(ext) for ext in (".db-wal", ".db-shm", ".db-journal")
+        ):
+            return True
     in_temp = any(_within(path, root) for root in config.temp_roots)
-    return in_temp and not is_executable_path(path, config)
+    return in_temp and not is_exec
 
 
 def is_startup_path(path: str, config: MonitorConfig) -> bool:
@@ -388,6 +423,14 @@ class FileMonitor:
         dedupe_key: Optional[str] = None,
         cooldown_seconds: float = 0.0,
     ) -> Alert:
+        # Respect persistent operator "Mark Normal" suppression for non-critical repeats.
+        if (
+            dedupe_key
+            and alert.severity != "critical"
+            and hasattr(self.storage, "is_dedupe_key_normal")
+            and self.storage.is_dedupe_key_normal(dedupe_key)
+        ):
+            return alert
         persisted = self.storage.record_alert(
             alert,
             dedupe_key=dedupe_key,
@@ -482,21 +525,61 @@ class FileMonitor:
                     error=error,
                 )
 
+        # Suppress ephemeral create+delete scratch files (atomic saves, staging temp files)
+        # for ordinary non-executable, non-protected files within the same burst window.
+        by_path = {
+            path: kinds
+            for path, kinds in by_path.items()
+            if not (
+                "created" in kinds
+                and "deleted" in kinds
+                and not is_executable_path(path, self.config)
+                and not is_startup_path(path, self.config)
+                and not is_critical_path(path, self.config)
+            )
+        }
+        if not by_path:
+            return
+
         protected_paths = {
             path for path in by_path
             if is_startup_path(path, self.config) or is_critical_path(path, self.config)
         }
         ordinary_paths = set(by_path) - protected_paths
+        deleted_ordinary = {path for path in ordinary_paths if "deleted" in by_path[path]}
         bulk_kinds_only = all(
             by_path[path] <= {"created", "modified", "moved"} for path in ordinary_paths
         )
+        is_delete_burst = len(deleted_ordinary) >= self.config.burst_threshold
         is_burst = (
             len(ordinary_paths) >= self.config.burst_threshold
             and bulk_kinds_only
             and bool(ordinary_paths)
         )
 
-        if is_burst:
+        if is_delete_burst:
+            self._emit_alert(
+                Alert(
+                    module="module_b",
+                    severity="warning",
+                    title=f"Rapid file deletion burst ({len(deleted_ordinary)} files)",
+                    grouped_count=len(deleted_ordinary),
+                    signals={
+                        "event_count": len(events),
+                        "unique_paths": len(deleted_ordinary),
+                        "paths_sample": sorted(deleted_ordinary)[:10],
+                        "delete_burst": True,
+                    },
+                ),
+                dedupe_key="file-delete-burst",
+                cooldown_seconds=self.config.cooldown_seconds,
+            )
+            by_path = {
+                path: kinds
+                for path, kinds in by_path.items()
+                if path in protected_paths or path not in deleted_ordinary
+            }
+        elif is_burst:
             self._emit_alert(
                 Alert(
                     module="module_b",

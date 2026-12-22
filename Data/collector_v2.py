@@ -214,6 +214,22 @@ def _empty_gpu_metrics() -> Dict[str, Any]:
     }
 
 
+def get_gpu_vram_free_mb() -> Optional[float]:
+    """Return free dedicated NVIDIA GPU VRAM in MB, or None if unavailable."""
+    if not _init_nvml() or _nvml_handle is None:
+        return None
+    nvml = _nvml_handle
+    try:
+        if nvml.nvmlDeviceGetCount() == 0:
+            return None
+        handle = nvml.nvmlDeviceGetHandleByIndex(0)
+        mem = nvml.nvmlDeviceGetMemoryInfo(handle)
+        return float(mem.free) / (1024 ** 2)
+    except Exception as exc:
+        LOGGER.debug("Could not query NVML free VRAM: %s", exc)
+        return None
+
+
 # ── LibreHardwareMonitor (CPU Package Temp) ─────────────────────────────────
 
 def _init_lhm() -> bool:
@@ -234,7 +250,10 @@ def _init_lhm() -> bool:
     except Exception as e:
         LOGGER.debug("LibreHardwareMonitor initialization failed: %s", e)
         _warn_lhm_unavailable()
-        _LHM_HEALTH.record_degraded(f"LibreHardwareMonitor unavailable: {e}", recoverable=False)
+        _LHM_HEALTH.record_degraded(
+            "Optional: LibreHardwareMonitor not running (GPU temp active via NVML)",
+            recoverable=False,
+        )
         _lhm_initialized = True
         return False
 

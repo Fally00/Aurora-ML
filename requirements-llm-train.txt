@@ -1,0 +1,12 @@
+# Optional GPU training dependencies for Aurora-4B QLoRA fine-tuning.
+# NEVER bundle these into Aurora.exe or the core runtime requirements.txt!
+# Install in a dedicated CUDA virtualenv or Google Colab GPU runtime:
+#   pip install -r requirements-llm-train.txt
+
+torch>=2.4.0
+transformers>=4.51.0
+peft>=0.15.0
+bitsandbytes>=0.45.0
+datasets>=3.0.0
+accelerate>=1.4.0
+safetensors>=0.4.5

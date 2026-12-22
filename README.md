@@ -1,7 +1,8 @@
 # Aurora-ML
 
-Aurora is a **local-first, workload-aware, ML-driven Windows endpoint defense platform**. It combines 1 Hz hardware and process telemetry, OS filesystem and Windows Event Log monitoring, workload-contextual behavioral profiling, pure-NumPy local machine learning, multi-source incident correlation, and strictly guarded, reversible response modes (`OBSERVE`, `ASSIST`, `AUTO`).
+Aurora is a **local-first, workload-aware, ML-driven Windows endpoint defense platform** with an on-demand, GPU-only conversational assistant. It combines 1 Hz hardware and process telemetry, OS filesystem and Windows Event Log monitoring, workload-contextual behavioral profiling, pure-NumPy local machine learning, multi-source incident correlation, and strictly guarded, reversible response modes (`OBSERVE`, `ASSIST`, `AUTO`).
 
+> **New to Aurora?** Read the visual overview PDF: [docs/Aurora_Overview.pdf](docs/Aurora_Overview.pdf) (purpose, capabilities, safety barriers, and architecture).
 > **Default posture is safe:** Aurora starts in **`OBSERVE`** mode and never modifies the host unless an operator explicitly enables `ASSIST` (explicit approval per action) or `AUTO` (strict multi-source high-confidence reversible containment).
 
 ---
@@ -22,7 +23,8 @@ Aurora distinguishes clearly between what is implemented, mocked, host-validated
 | Local pure-NumPy Isolation Forest + Softmax + SHA-256 Registry + Rollback | Yes | Yes (tamper/pickle rejection, purged splits) | Yes (0.26 ms mean inference; local + SWEAT/CICIDS models trained & verified) | Pending evaluation on multi-day 5-workload host recordings |
 | Multi-source incident correlation & explainability | Yes | Yes | Yes (SQLite persistence + UI inspection) | Pending adversarial red-team test VM validation |
 | Autonomous response (`OBSERVE` / `ASSIST` / `AUTO`), allowlists, undo, SHA-256 audit log | Yes | Yes (policy, quarantine restore, mock netsh/process) | Quarantine vault live; `netsh` & process suspend tested via mocks/injectors | Pending elevated live firewall & isolated VM adversarial testing |
-| Textual operational dashboard, CLI (`python -m aurora`), & one-file `Aurora.exe` | Yes | Yes (`App.run_test()` pilot + 80% CLI coverage) | Yes (`dist\Aurora.exe` 30.63 MB built & smoke-tested on Windows 11) | Pending CI release signing/distribution |
+| On-demand GPU Assistant (`a` screen + `aurora chat` + `aurora llm`) | Yes | Yes (prompt-injection, gaming/VRAM governor, Win32 Job Object, SHA-256 tamper, proposal -> approve -> undo) | Yes (grounded mode + live RTX 5050 VRAM probe verified in `Aurora.exe`) | Pending live `llama-server.exe` + 3B GGUF download & token-speed soak |
+| Textual operational dashboard, CLI (`python -m aurora`), & one-file `Aurora.exe` | Yes | Yes (`161 passed`, `80%` coverage, `App.run_test()` pilot) | Yes (`dist\Aurora.exe` 30.7 MB built & smoke-tested on Windows 11) | Pending CI release signing/distribution |
 
 ---
 
@@ -53,6 +55,13 @@ aurora/
     network_analyzer.py LOLBin egress, high-risk ports, fan-out, periodic beaconing
     temporal.py        Sustained anomaly window, CUSUM change-point, repetition, multi-stage sequences
     ml_detector.py     Local verified model inference + workload baseline fusion
+  assistant/
+    policy.py          GPU-only, VRAM, and gaming workload barriers (Data/assistant_policy.json)
+    context.py         Read-only SafeContextBuilder with <UNTRUSTED_TELEMETRY> injection delimiters
+    grounded.py        Zero-weight deterministic Q&A & proposal fallback (0 MB extra RAM/VRAM)
+    installer.py       SHA-256-verified installer for pinned CUDA llama-server.exe + GGUF model
+    worker.py          On-demand GPU child worker (--n-gpu-layers 999) + Win32 Job Object (KILL_ON_JOB_CLOSE)
+    service.py         Unified AssistantService bridging governor, GPU worker, fallback, and ResponseEngine
   response/
     policy.py          OBSERVE/ASSIST/AUTO gates, immutable Windows process/path/IP allowlists
     actions.py         Reversible process suspend/resume, hash-verified quarantine vault, TTL IP blocks
@@ -149,13 +158,36 @@ Models are never shipped as untrusted `.pkl` binaries (see [Models/PROVENANCE.md
 .\.venv\Scripts\python.exe -m aurora audit --verify
 ```
 
+### Conversational Assistant (GPU-Only On-Demand + Grounded Fallback)
+
+Press **`a`** inside the dashboard (or run `aurora chat`) to open the dedicated Assistant console:
+
+```powershell
+# Standalone Assistant console (loads GPU LLM on open, unloads to 0 MB VRAM on /exit)
+.\.venv\Scripts\python.exe -m aurora chat
+.\.venv\Scripts\python.exe -m aurora chat --ask "Are there any active incidents?"
+
+# Install, inspect, or SHA-256 verify the external GPU runtime (llama-server.exe + Aurora-4B or 3B Q4 GGUF)
+.\.venv\Scripts\python.exe -m aurora llm status
+.\.venv\Scripts\python.exe -m aurora llm install --server <path-or-https-url-to-llama-server-cuda.zip> --model <path-or-https-url-to-gguf>
+.\.venv\Scripts\python.exe -m aurora llm verify
+```
+
+- **True 0 MB VRAM unload:** `llama-server.exe` runs as a child process attached to a Win32 Job Object (`KILL_ON_JOB_CLOSE`), offloading 100% of layers to VRAM (`--n-gpu-layers 999`). Closing the assistant (`Esc` / `/exit`), entering `gaming` workload, or hitting the idle timeout terminates the child process immediately so Windows + CUDA reclaim 100% of VRAM and worker RAM.
+- **Hybrid grounded + general Q&A:** Live questions about this PC (processes, metrics, alerts, incidents) stay strictly grounded in `<UNTRUSTED_TELEMETRY>`, while general Windows/cybersecurity/tech questions are answered freely.
+- **Custom Aurora-4B training pipeline:** Distill 3,000 conversations via Google AI Studio Gemini ([scripts/generate_aurora_llm_dataset.py](scripts/generate_aurora_llm_dataset.py)), run automated `SafetyPolicy` + grounding verification ([scripts/verify_aurora_llm_dataset.py](scripts/verify_aurora_llm_dataset.py)), and fine-tune/export `Aurora-4B-Defender-Q4_K_M.gguf` ([scripts/train_aurora_4b_qlora.py](scripts/train_aurora_4b_qlora.py), guide: [docs/AURORA_4B_TRAINING.md](docs/AURORA_4B_TRAINING.md)).
+- **Grounded zero-weight fallback:** If no dedicated NVIDIA GPU is present, VRAM is low (`< 3800 MB`), workload is `gaming`, or the local LLM isn't installed yet, Aurora seamlessly answers using its zero-weight deterministic grounded assistant over live SQLite telemetry and incidents.
+- **Propose-only safety:** Proposed fixes (e.g., quarantining a malicious file) always pass through `SafetyPolicy`, require explicit operator `/approve <id>`, remain reversible via `/undo <id>`, and are logged to the SHA-256 `response_audit.jsonl`.
+
 ### Dashboard Keys & Commands
 
 | Key | Action |
 |---|---|
+| `a` | Open dedicated Assistant console (`Esc` closes & unloads GPU worker) |
 | `q` | Quit and shut down cleanly |
 | `Tab` / `↑` `↓` | Navigate panels and tables |
 | `i` | Inspect latest incident explanation and timeline |
+| `c` | Expand / shrink dashboard console pane |
 | `n` / `d` | Mark selected alert normal / dismiss alert |
 | `p` | Pause or resume dashboard refresh |
 | `x` | Emergency panic disable (forces `OBSERVE`) |
@@ -185,7 +217,7 @@ Measured with `.\.venv\Scripts\python.exe -m scripts.benchmark_defender --multi-
 | `cpu_burst` | **0.066%** | **74.72 MB** | 11.9 ms / 16.0 ms | **0.257 ms** / 0.319 ms | 0 | 0.125 s | PASS |
 | `io_burst` | **0.082%** | **74.85 MB** | 15.4 ms / 16.0 ms | **0.253 ms** / 0.348 ms | 0 | 0.110 s | PASS |
 
-Target budgets: `< 1.0%` normalized CPU overhead, `< 150 MB` peak RSS, `0` dropped events.
+Target budgets: `< 1.0%` normalized CPU overhead, `< 200 MB` peak `Aurora.exe` host RSS (GPU LLM worker RAM/VRAM tracked separately only while chat is open), `0` dropped events.
 
 Re-run on your own machine or monitor a running PID with:
 

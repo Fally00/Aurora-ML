@@ -60,5 +60,5 @@ warn_return_any = false
 warn_unused_ignores = true
 ignore_missing_imports = true
 check_untyped_defs = true
-files = ["aurora", "Core", "Data", "aurora_cli.py", "aurora_ui.py", "config.py"]
+files = ["aurora", "Core", "Data", "aurora_cli.py", "aurora_desktop.py", "aurora_ui.py", "config.py"]
 exclude = ["Data/verify_nvml.py"]

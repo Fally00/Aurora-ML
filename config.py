@@ -59,3 +59,12 @@ AUDIT_LOG_PATH = os.path.join(DATA_DIR, "db", "response_audit.jsonl")
 AUTONOMY_CONFIG_PATH = os.path.join(DATA_DIR, "autonomy_mode.json")
 EMERGENCY_DISABLE_FILE = os.path.join(DATA_DIR, "autonomy_disabled")
 
+# On-demand GPU assistant runtime paths and host RAM budget
+LLM_DIR = os.path.join(DATA_DIR, "llm")
+ASSISTANT_POLICY_PATH = os.path.join(DATA_DIR, "assistant_policy.json")
+AURORA_RSS_BUDGET_MB = 200.0
+
+# Local engine IPC state & isolated WebView2/Edge app profile
+IPC_STATE_PATH = os.path.join(DATA_DIR, "ipc_state.json")
+GUI_PROFILE_DIR = os.path.join(DATA_DIR, "webui_profile")
+

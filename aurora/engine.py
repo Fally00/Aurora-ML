@@ -8,7 +8,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from Core.alerts import Alert
 from Core.schema_v2 import SystemSnapshotV2
@@ -85,16 +85,19 @@ def alert_to_signal(alert: Alert, *, workload: str) -> Optional[DetectionSignal]
     is_exec = bool(sig_data.get("executable"))
     is_startup = bool(sig_data.get("startup_path"))
     is_critical = bool(sig_data.get("critical_path"))
-    if alert.severity == "info" and not (is_exec or is_startup or is_critical):
-        return None  # Ordinary info file bursts remain in alerts without escalating to incidents
+    is_delete_burst = bool(sig_data.get("delete_burst"))
+    # Only security-relevant file events (executables, startup/critical paths, or mass deletion
+    # bursts) escalate into security Incidents; ordinary single document edits stay passive alerts.
+    if not (is_exec or is_startup or is_critical or is_delete_burst):
+        return None
 
-    conf = 0.72 if (is_startup or is_critical) else (0.62 if is_exec else 0.45)
+    conf = 0.72 if (is_startup or is_critical) else (0.68 if is_delete_burst else 0.62)
     return DetectionSignal(
         source="file_monitor",
         rule_id=(
             "file_startup_or_critical"
             if (is_startup or is_critical)
-            else ("file_executable_change" if is_exec else "file_watched_change")
+            else ("file_mass_deletion_burst" if is_delete_burst else "file_executable_change")
         ),
         title=alert.title,
         description=f"File monitor event on {file_path or 'watched path'} during {workload}.",
@@ -158,8 +161,15 @@ class DefenseEngine:
         self._last_workload = WorkloadAssessment(label="unknown", confidence=0.0, source="heuristic")
         self._last_ml: Optional[MLTickResult] = None
         self._behavioral_status = "learning"
+        self._workload_listeners: list[Callable[[str], None]] = []
         self._health = HealthTracker("defense_engine")
         get_health_registry().register(self._health)
+
+    def register_workload_listener(self, callback: Callable[[str], None]) -> None:
+        """Subscribe to workload transitions (used by Assistant governor to unload on gaming)."""
+        with self._state_lock:
+            if callback not in self._workload_listeners:
+                self._workload_listeners.append(callback)
 
     @property
     def is_active(self) -> bool:
@@ -336,8 +346,17 @@ class DefenseEngine:
             self._last_profile_save = time.monotonic()
 
         # 6. Incident correlation & autonomous/assisted response
+        # Only escalate to security Incidents when backed by at least one concrete host/OS
+        # security signal (process, network, file, event_log) or a multi-stage kill-chain
+        # sequence. Pure system-wide statistical/ML drift (e.g., browsing bandwidth/RAM shift)
+        # updates `behavioral_status` without flooding the Incident list with false alarms.
+        _STAT_ONLY = {"ml_anomaly", "baseline_deviation", "temporal"}
+        has_concrete_security_signal = any(
+            (s.source not in _STAT_ONLY) or (s.rule_id == "temporal_activity_sequence")
+            for s in signals
+        )
         incidents: list[Incident] = []
-        if signals:
+        if signals and has_concrete_security_signal:
             wl_ctx = {
                 "label": wl.label,
                 "confidence": round(wl.confidence, 3),
@@ -379,6 +398,13 @@ class DefenseEngine:
             self._last_workload = wl
             self._last_ml = ml_res
             self._behavioral_status = status
+            listeners = list(self._workload_listeners) if wl.transition is not None else []
+
+        for cb in listeners:
+            try:
+                cb(wl.label)
+            except Exception as exc:
+                LOGGER.warning("Workload listener callback failed: %s", exc)
 
         self._health.record_success(
             ticks=self._tick_count,

@@ -23,6 +23,11 @@ from aurora.workload.profiles import BaselineDeviation, WorkloadProfileStore
 
 LOGGER = logging.getLogger(__name__)
 
+_IGNORE_PRIMARY_PROCS = frozenset({
+    "aurora.exe", "auroragui.exe", "llama-server.exe",
+    "system", "system idle process", "registry", "memory compression", "dwm.exe",
+})
+
 
 @dataclass
 class MLTickResult:
@@ -189,10 +194,13 @@ class MLDetectionEngine:
 
         signals: list[DetectionSignal] = []
 
-        # Emit single-tick contextual ML / baseline signal when strongly anomalous.
-        if is_anomalous:
-            primary_proc = max(processes, key=lambda p: p.cpu_percent, default=None) if processes else None
-            if ml_score is not None and ml_threshold is not None and ml_score >= ml_threshold:
+        # Emit single-tick contextual ML / baseline signal only when decisively anomalous
+        # (transient borderline spikes still feed TemporalAnomalyDetector below so sustained
+        # anomalies always trigger without spamming 1-second false positives).
+        if is_anomalous and workload != "unknown":
+            eligible_procs = [p for p in processes if p.name.casefold() not in _IGNORE_PRIMARY_PROCS]
+            primary_proc = max(eligible_procs, key=lambda p: p.cpu_percent, default=None) if eligible_procs else None
+            if ml_score is not None and ml_threshold is not None and ml_score >= (ml_threshold * 1.12):
                 signals.append(
                     DetectionSignal(
                         source="ml_anomaly",
@@ -217,7 +225,7 @@ class MLDetectionEngine:
                         },
                     )
                 )
-            elif deviation.violated_metrics:
+            elif deviation.violated_metrics and deviation.overall_score >= 0.80:
                 signals.append(
                     DetectionSignal(
                         source="baseline_deviation",

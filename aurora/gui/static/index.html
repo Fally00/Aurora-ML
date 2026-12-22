@@ -1,0 +1,1040 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Aurora Defender</title>
+<link rel="icon" type="image/png" href="/assets/logo.png" />
+<style>
+  :root {
+    --bg: #070c16;
+    --bg-elev: #0e1628;
+    --bg-card: #111c32;
+    --bg-hover: #172542;
+    --border: #1e2f4f;
+    --text: #e2e8f0;
+    --muted: #8b9bb7;
+    --accent: #38bdf8;
+    --green: #10b981;
+    --amber: #f59e0b;
+    --red: #ef4444;
+    --purple: #a78bfa;
+    --radius: 12px;
+    --font: "Segoe UI", system-ui, -apple-system, sans-serif;
+    --mono: "Cascadia Code", "Consolas", ui-monospace, monospace;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; background: var(--bg); color: var(--text); font-family: var(--font); font-size: 13.5px; overflow: hidden; }
+  button, input, select { font-family: inherit; color: inherit; }
+
+  .shell { display: grid; grid-template-columns: 224px 1fr; height: 100vh; }
+
+  /* Sidebar */
+  .sidebar {
+    background: var(--bg-elev);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    padding: 16px 12px;
+    gap: 6px;
+  }
+  .brand {
+    display: flex; align-items: center; gap: 10px;
+    padding: 6px 10px 14px; border-bottom: 1px solid var(--border); margin-bottom: 8px;
+  }
+  .brand-logo {
+    width: 38px; height: 38px; object-fit: contain; flex-shrink: 0;
+    filter: drop-shadow(0 2px 8px rgba(56,189,248,0.32));
+  }
+  .brand h1 { font-size: 15px; font-weight: 700; letter-spacing: 0.4px; }
+  .brand small { display: block; color: var(--muted); font-size: 11px; }
+
+  .nav-btn {
+    display: flex; align-items: center; justify-content: space-between;
+    width: 100%; background: transparent; border: 1px solid transparent;
+    border-radius: 9px; padding: 9px 11px; cursor: pointer;
+    text-align: left; color: var(--muted); font-weight: 500; transition: 0.14s;
+  }
+  .nav-btn:hover { background: var(--bg-hover); color: var(--text); }
+  .nav-btn.active { background: rgba(56,189,248,0.13); border-color: rgba(56,189,248,0.35); color: #f8fafc; }
+  .pill-count {
+    font-size: 11px; font-weight: 700; padding: 1px 7px; border-radius: 999px;
+    background: rgba(148,163,184,0.15); color: var(--text);
+  }
+  .pill-count.warn { background: rgba(245,158,11,0.22); color: #fcd34d; }
+  .pill-count.crit { background: rgba(239,68,68,0.25); color: #fca5a5; }
+
+  .side-footer {
+    margin-top: auto; padding-top: 12px; border-top: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 8px; font-size: 11.5px; color: var(--muted);
+  }
+  .rss-meter { height: 5px; background: #17233a; border-radius: 99px; overflow: hidden; }
+  .rss-fill { height: 100%; background: var(--green); width: 35%; transition: width 0.4s; }
+
+  /* Main area */
+  .main { display: flex; flex-direction: column; min-width: 0; overflow: hidden; }
+  .topbar {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 12px 20px; border-bottom: 1px solid var(--border); background: var(--bg-elev);
+  }
+  .top-left { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .chip {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    background: var(--bg-card); border: 1px solid var(--border);
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); }
+  .dot.warn { background: var(--amber); }
+  .dot.crit { background: var(--red); }
+
+  .mode-group { display: inline-flex; background: var(--bg); border: 1px solid var(--border); border-radius: 9px; padding: 2px; }
+  .mode-btn {
+    border: none; background: transparent; padding: 5px 11px; border-radius: 7px;
+    font-size: 11.5px; font-weight: 700; cursor: pointer; color: var(--muted);
+  }
+  .mode-btn.active { background: var(--accent); color: #05131f; }
+  .mode-btn.active.assist { background: var(--amber); color: #1c1002; }
+  .mode-btn.active.auto { background: var(--green); color: #031f16; }
+
+  .btn {
+    border: 1px solid var(--border); background: var(--bg-card); color: var(--text);
+    padding: 6px 12px; border-radius: 8px; font-size: 12px; font-weight: 600; cursor: pointer;
+    transition: 0.14s;
+  }
+  .btn:hover { background: var(--bg-hover); }
+  .btn.primary { background: var(--accent); color: #04131d; border-color: transparent; }
+  .btn.primary:hover { filter: brightness(1.08); }
+  .btn.danger { background: rgba(239,68,68,0.18); border-color: rgba(239,68,68,0.5); color: #fca5a5; }
+  .btn.danger:hover { background: rgba(239,68,68,0.3); }
+  .btn.success { background: rgba(16,185,129,0.2); border-color: rgba(16,185,129,0.5); color: #6ee7b7; }
+  .btn.sm { padding: 4px 9px; font-size: 11.5px; }
+
+  .warn-banner {
+    display: none; padding: 7px 20px; background: rgba(245,158,11,0.14);
+    border-bottom: 1px solid rgba(245,158,11,0.35); color: #fcd34d; font-size: 12px;
+  }
+  .warn-banner.show { display: block; }
+
+  .content { flex: 1; overflow-y: auto; padding: 18px 20px 24px; }
+  .view { display: none; }
+  .view.active { display: block; }
+
+  /* Cards & Grids */
+  .grid-5 { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; margin-bottom: 16px; }
+  .grid-2 { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); gap: 14px; }
+  .activity-grid { display: grid; grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.35fr); gap: 14px; }
+  .inc-grid { display: grid; grid-template-columns: minmax(270px, 340px) minmax(0, 1fr); gap: 16px; align-items: start; }
+  @media (max-width: 1020px) { .grid-2, .activity-grid, .inc-grid { grid-template-columns: minmax(0, 1fr); } }
+
+  .card {
+    background: var(--bg-card); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 14px 15px;
+    min-width: 0; overflow-wrap: break-word;
+  }
+  .inc-list-scroll { max-height: calc(100vh - 190px); overflow-y: auto; padding-right: 4px; }
+  .fact-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; margin: 12px 0; }
+  .fact-box { background: var(--bg); border: 1px solid var(--border); border-radius: 9px; padding: 10px 12px; min-width: 0; }
+  .fact-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; color: var(--muted); margin-bottom: 4px; }
+  .fact-val { font-size: 13px; color: #f1f5f9; font-weight: 600; overflow-wrap: anywhere; }
+  .rec-banner {
+    background: rgba(56,189,248,0.1); border: 1px solid rgba(56,189,248,0.35);
+    border-radius: 9px; padding: 10px 12px; margin-top: 10px; font-size: 12.5px; line-height: 1.5;
+  }
+  .src-pill {
+    display: inline-block; font-size: 11px; font-weight: 600; padding: 2px 8px;
+    border-radius: 999px; background: rgba(148,163,184,0.15); color: #cbd5e1; margin: 2px 4px 2px 0;
+  }
+  .sev.ok { background: rgba(16,185,129,0.2); color: #6ee7b7; }
+  .sev.neutral { background: rgba(148,163,184,0.18); color: #cbd5e1; }
+  details.raw-tech { margin-top: 10px; font-size: 12px; color: var(--muted); }
+  details.raw-tech summary { cursor: pointer; user-select: none; }
+  details.raw-tech pre {
+    margin-top: 8px; background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+    padding: 10px; font-family: var(--mono); font-size: 11.5px; white-space: pre-wrap; word-break: break-word; overflow-x: auto;
+  }
+  .card-hdr {
+    display: flex; align-items: center; justify-content: space-between;
+    margin-bottom: 10px; font-size: 12px; font-weight: 700; text-transform: uppercase;
+    letter-spacing: 0.6px; color: var(--muted);
+  }
+  .metric-val { font-size: 24px; font-weight: 700; font-family: var(--mono); color: #f8fafc; }
+  .metric-sub { font-size: 11.5px; color: var(--muted); margin-top: 3px; }
+  canvas.spark { width: 100%; height: 42px; display: block; margin-top: 8px; }
+  .bar { height: 7px; background: #17253e; border-radius: 99px; overflow: hidden; margin-top: 10px; }
+  .bar > div { height: 100%; background: linear-gradient(90deg, #0ea5e9, #10b981); transition: width 0.35s; }
+
+  /* Tables */
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th { text-align: left; color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; padding: 8px 10px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+  td { padding: 8px 10px; border-bottom: 1px solid rgba(30,47,79,0.55); vertical-align: middle; }
+  td.nowrap { white-space: nowrap; word-break: normal; overflow-wrap: normal; width: 1%; }
+  tr:hover td { background: rgba(56,189,248,0.04); }
+  .mono { font-family: var(--mono); }
+  .sev {
+    display: inline-flex; align-items: center; justify-content: center;
+    font-size: 11px; font-weight: 700; padding: 3px 9px; border-radius: 6px;
+    text-transform: uppercase; letter-spacing: 0.35px;
+    white-space: nowrap; word-break: normal; overflow-wrap: normal;
+  }
+  .sev.critical, .sev.high { background: rgba(239,68,68,0.2); color: #fca5a5; }
+  .sev.warning, .sev.medium { background: rgba(245,158,11,0.2); color: #fcd34d; }
+  .sev.info, .sev.low { background: rgba(56,189,248,0.18); color: #7dd3fc; }
+
+  /* Filters / Toolbar */
+  .toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 12px; }
+  .input {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+    padding: 7px 11px; font-size: 13px; outline: none; min-width: 220px;
+  }
+  .input:focus { border-color: var(--accent); }
+
+  /* Incident cards */
+  .inc-item {
+    border: 1px solid var(--border); background: var(--bg-elev);
+    border-radius: 10px; padding: 12px; margin-bottom: 10px; cursor: pointer;
+  }
+  .inc-item:hover, .inc-item.selected { border-color: var(--accent); background: #13203b; }
+  .evidence-box { background: var(--bg); border: 1px solid var(--border); border-radius: 9px; padding: 11px; font-family: var(--mono); font-size: 12px; white-space: pre-wrap; margin-top: 8px; }
+
+  /* Chat View */
+  .chat-wrap { display: flex; flex-direction: column; height: calc(100vh - 115px); }
+  .chat-status { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; flex-wrap: wrap; }
+  .chat-log {
+    flex: 1; overflow-y: auto; background: var(--bg-elev); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 14px; display: flex; flex-direction: column; gap: 10px;
+  }
+  .msg { max-width: 84%; padding: 10px 13px; border-radius: 11px; line-height: 1.48; white-space: pre-wrap; }
+  .msg.user { align-self: flex-end; background: rgba(56,189,248,0.18); border: 1px solid rgba(56,189,248,0.35); }
+  .msg.bot { align-self: flex-start; background: var(--bg-card); border: 1px solid var(--border); }
+  .msg .meta { font-size: 11px; color: var(--muted); margin-bottom: 4px; font-weight: 600; }
+  .proposal-card {
+    margin-top: 8px; padding: 10px; border-radius: 8px;
+    background: rgba(245,158,11,0.12); border: 1px solid rgba(245,158,11,0.4);
+  }
+  .chat-form { display: flex; gap: 8px; margin-top: 10px; }
+  .chat-form input { flex: 1; }
+  .quick-prompts { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+  .quick-chip {
+    font-size: 11.5px; padding: 4px 9px; border-radius: 999px; cursor: pointer;
+    background: var(--bg-card); border: 1px solid var(--border); color: var(--muted);
+  }
+  .quick-chip:hover { color: var(--text); border-color: var(--accent); }
+
+  .toast {
+    position: fixed; right: 18px; bottom: 18px; padding: 10px 14px; border-radius: 9px;
+    background: #16233d; border: 1px solid var(--accent); color: #f8fafc; font-size: 12.5px;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.45); opacity: 0; pointer-events: none; transition: 0.2s;
+  }
+  .toast.show { opacity: 1; }
+  .empty { color: var(--muted); padding: 18px 8px; text-align: center; font-size: 12.5px; }
+</style>
+</head>
+<body>
+<div class="shell">
+  <aside class="sidebar">
+    <div class="brand">
+      <img src="/assets/logo.png" alt="Aurora" class="brand-logo" />
+      <div>
+        <h1>AURORA</h1>
+        <small id="machine-label">Endpoint Defender</small>
+      </div>
+    </div>
+
+    <button class="nav-btn active" data-tab="overview">
+      <span>Overview</span>
+      <span class="pill-count" id="nav-wl">idle</span>
+    </button>
+    <button class="nav-btn" data-tab="incidents">
+      <span>Incidents &amp; Actions</span>
+      <span class="pill-count" id="nav-inc">0</span>
+    </button>
+    <button class="nav-btn" data-tab="activity">
+      <span>Processes &amp; Alerts</span>
+      <span class="pill-count" id="nav-alerts">0</span>
+    </button>
+    <button class="nav-btn" data-tab="assistant">
+      <span>Aurora-4B Chat</span>
+      <span class="pill-count" id="nav-llm">0 MB</span>
+    </button>
+    <button class="nav-btn" data-tab="system">
+      <span>Models &amp; Health</span>
+      <span class="pill-count" id="nav-ml">ML</span>
+    </button>
+
+    <div class="side-footer">
+      <div style="display:flex;justify-content:space-between;">
+        <span>Engine RAM</span>
+        <span class="mono" id="rss-label">-- / 200 MB</span>
+      </div>
+      <div class="rss-meter"><div class="rss-fill" id="rss-fill"></div></div>
+      <div style="display:flex;justify-content:space-between;">
+        <span id="conn-state">Connecting...</span>
+        <span class="mono" id="uptime-label">00:00:00</span>
+      </div>
+    </div>
+  </aside>
+
+  <section class="main">
+    <header class="topbar">
+      <div class="top-left">
+        <span class="chip"><span class="dot" id="status-dot"></span><span id="beh-label">Starting</span></span>
+        <span class="chip" id="wl-chip">Workload: --</span>
+        <span class="chip" id="modb-chip">File Monitor: --</span>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <div class="mode-group">
+          <button class="mode-btn" data-mode="observe">OBSERVE</button>
+          <button class="mode-btn" data-mode="assist">ASSIST</button>
+          <button class="mode-btn" data-mode="auto">AUTO</button>
+        </div>
+      </div>
+    </header>
+    <div class="warn-banner" id="warn-banner"></div>
+
+    <main class="content">
+      <!-- OVERVIEW -->
+      <div class="view active" id="view-overview">
+        <div class="grid-5">
+          <div class="card">
+            <div class="card-hdr"><span>CPU</span><span class="mono" id="cpu-temp">--</span></div>
+            <div class="metric-val" id="cpu-val">--%</div>
+            <div class="metric-sub" id="cpu-sub">Per-core load</div>
+            <canvas class="spark" id="spark-cpu" width="260" height="42"></canvas>
+          </div>
+          <div class="card">
+            <div class="card-hdr"><span>GPU / VRAM</span><span class="mono" id="gpu-temp">--</span></div>
+            <div class="metric-val" id="gpu-val">--%</div>
+            <div class="metric-sub" id="gpu-sub">VRAM --</div>
+            <canvas class="spark" id="spark-gpu" width="260" height="42"></canvas>
+          </div>
+          <div class="card">
+            <div class="card-hdr"><span>Memory</span><span class="mono" id="ram-pct">--%</span></div>
+            <div class="metric-val" id="ram-val">-- GB</div>
+            <div class="metric-sub" id="ram-sub">Host RAM</div>
+            <div class="bar"><div id="ram-bar" style="width:0%"></div></div>
+          </div>
+          <div class="card">
+            <div class="card-hdr"><span>Disk</span><span class="mono" id="disk-pct">--%</span></div>
+            <div class="metric-val" id="disk-val">-- GB</div>
+            <div class="metric-sub" id="disk-sub">Free space</div>
+            <div class="bar"><div id="disk-bar" style="width:0%"></div></div>
+          </div>
+          <div class="card">
+            <div class="card-hdr"><span>Network</span><span class="mono">LIVE</span></div>
+            <div class="metric-val" id="net-val">-- kbps</div>
+            <div class="metric-sub">60s rolling throughput</div>
+            <canvas class="spark" id="spark-net" width="260" height="42"></canvas>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-hdr"><span>Top Processes (CPU / GPU)</span><span class="mono" id="proc-count">0</span></div>
+            <table>
+              <thead><tr><th>PID</th><th>Process</th><th>CPU %</th><th>GPU MB</th></tr></thead>
+              <tbody id="ov-procs"></tbody>
+            </table>
+          </div>
+          <div class="card">
+            <div class="card-hdr"><span>Latest Incidents &amp; Alerts</span><button class="btn sm" onclick="switchTab('incidents')">View All</button></div>
+            <div id="ov-incidents"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- INCIDENTS & ACTIONS -->
+      <div class="view" id="view-incidents">
+        <div class="inc-grid">
+          <div class="card">
+            <div class="card-hdr">
+              <span>Security Incidents (<span id="inc-total">0</span>)</span>
+              <button class="btn sm" id="inc-clear-all" onclick="dismissAllIncidents()">Dismiss All</button>
+            </div>
+            <div class="inc-list-scroll" id="inc-list"><div class="empty">No open security incidents.</div></div>
+          </div>
+          <div class="card">
+            <div class="card-hdr"><span>Incident Report &amp; Response Actions</span></div>
+            <div id="inc-detail"><div class="empty">Select an incident to inspect its explanation, evidence, and recommended action.</div></div>
+            <div style="margin-top:18px;">
+              <div class="card-hdr"><span>Containment Action Queue (Reversible + Audited)</span></div>
+              <div id="actions-list"><div class="empty">No response actions recorded.</div></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- PROCESSES & ALERTS -->
+      <div class="view" id="view-activity">
+        <div class="activity-grid">
+          <div class="card">
+            <div class="card-hdr"><span>Active Processes</span></div>
+            <div class="toolbar">
+              <input class="input" id="proc-filter" placeholder="Filter process name or PID..." />
+            </div>
+            <table>
+              <thead><tr><th>PID</th><th>Name</th><th>CPU %</th><th>GPU MB</th></tr></thead>
+              <tbody id="full-procs"></tbody>
+            </table>
+          </div>
+          <div class="card">
+            <div class="card-hdr">
+              <span>Sensor Alerts</span>
+              <button class="btn sm" id="alerts-clear-all" onclick="dismissAllAlerts()">Dismiss All</button>
+            </div>
+            <div class="toolbar">
+              <input class="input" id="alert-filter" placeholder="Filter alerts..." />
+              <select class="input" id="alert-sev" style="min-width:120px;">
+                <option value="all">All Severities</option>
+                <option value="critical">Critical</option>
+                <option value="warning">Warning</option>
+                <option value="info">Info</option>
+              </select>
+            </div>
+            <table>
+              <thead><tr><th>Time</th><th>Severity</th><th>Alert</th><th>Actions</th></tr></thead>
+              <tbody id="full-alerts"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- AURORA-4B ASSISTANT -->
+      <div class="view" id="view-assistant">
+        <div class="chat-wrap">
+          <div class="chat-status">
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+              <span class="chip" id="chat-engine-chip">Engine: Standby (0 MB VRAM)</span>
+              <span class="chip" id="chat-vram-chip">Free VRAM: --</span>
+            </div>
+            <div style="display:flex;gap:8px;">
+              <button class="btn sm" id="chat-unload-btn">Unload GPU (0 MB)</button>
+              <button class="btn sm" id="chat-clear-btn">Clear</button>
+            </div>
+          </div>
+          <div class="chat-log" id="chat-log">
+            <div class="msg bot">
+              <div class="meta">Aurora Assistant</div>
+              Ask about live telemetry, processes, alerts, or general Windows security concepts. Live host answers stay strictly grounded in telemetry, and GPU VRAM unloads to 0 MB as soon as you leave this tab or close Aurora.
+            </div>
+          </div>
+          <div class="quick-prompts">
+            <span class="quick-chip" onclick="sendQuick('Give me a quick status summary of my PC right now.')">System status</span>
+            <span class="quick-chip" onclick="sendQuick('Are there any active incidents or suspicious alerts?')">Active incidents</span>
+            <span class="quick-chip" onclick="sendQuick('What is lsass.exe and why is it protected?')">What is lsass.exe?</span>
+            <span class="quick-chip" onclick="sendQuick('Explain how Aurora OBSERVE, ASSIST, and AUTO modes differ.')">Explain modes</span>
+          </div>
+          <form class="chat-form" id="chat-form">
+            <input class="input" id="chat-input" placeholder="Ask Aurora-4B anything about this PC or Windows security..." autocomplete="off" />
+            <button class="btn primary" type="submit" id="chat-send">Send</button>
+          </form>
+        </div>
+      </div>
+
+      <!-- SYSTEM & MODELS -->
+      <div class="view" id="view-system">
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-hdr"><span>Sensor &amp; Component Health</span></div>
+            <div id="health-list"></div>
+            <div style="margin-top:14px;">
+              <div class="card-hdr"><span>Manual Workload Override</span></div>
+              <div class="toolbar">
+                <button class="btn sm" onclick="setTag('idle')">idle</button>
+                <button class="btn sm" onclick="setTag('browsing')">browsing</button>
+                <button class="btn sm" onclick="setTag('compile')">compile</button>
+                <button class="btn sm" onclick="setTag('gaming')">gaming</button>
+                <button class="btn sm" onclick="setTag('stress')">stress</button>
+              </div>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-hdr"><span>SHA-256 ML Model Registry</span></div>
+            <div id="models-list"></div>
+            <div style="margin-top:16px;">
+              <div class="card-hdr"><span>Local GPU LLM Runtime (Aurora-4B / Qwen GGUF)</span></div>
+              <div id="llm-status-box" style="margin-bottom:10px;color:var(--muted);font-size:12.5px;"></div>
+              <div style="display:flex;flex-direction:column;gap:8px;">
+                <input class="input" id="llm-server-src" placeholder="Path or HTTPS URL to CUDA llama-server.exe / .zip" />
+                <input class="input" id="llm-model-src" placeholder="Optional: local path or HTTPS URL to Aurora-4B GGUF" />
+                <input class="input" id="llm-model-name" placeholder="Model filename (e.g. Aurora-4B-Defender-Q4_K_M.gguf)" />
+                <button class="btn primary" id="llm-install-btn" style="align-self:flex-start;">Install &amp; SHA-256 Verify</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </main>
+  </section>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+const params = new URLSearchParams(location.search);
+const TOKEN = params.get("token") || "";
+let activeTab = params.get("tab") || "overview";
+let latestState = null;
+let selectedIncidentId = null;
+let chatSessionOpen = false;
+let eventSource = null;
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+}
+function toast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.classList.add("show");
+  clearTimeout(el._t);
+  el._t = setTimeout(() => el.classList.remove("show"), 3200);
+}
+async function apiPost(path, body = {}) {
+  const res = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "Authorization": "Bearer " + TOKEN },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+  return data;
+}
+function fmtUptime(sec) {
+  sec = Math.max(0, Number(sec || 0));
+  const h = String(Math.floor(sec / 3600)).padStart(2, "0");
+  const m = String(Math.floor((sec % 3600) / 60)).padStart(2, "0");
+  const s = String(Math.floor(sec % 60)).padStart(2, "0");
+  return `${h}:${m}:${s}`;
+}
+function fmtTime(iso) {
+  if (!iso) return "--:--:--";
+  const m = String(iso).match(/T(\d{2}:\d{2}:\d{2})/);
+  return m ? m[1] : String(iso).slice(-8);
+}
+
+function drawSpark(canvasId, values, color) {
+  const cv = document.getElementById(canvasId);
+  if (!cv) return;
+  const ctx = cv.getContext("2d");
+  const w = cv.width, h = cv.height;
+  ctx.clearRect(0, 0, w, h);
+  if (!values || values.length < 2) return;
+  const max = Math.max(...values, 1);
+  const min = Math.min(...values, 0);
+  const span = Math.max(max - min, 1);
+  ctx.beginPath();
+  values.forEach((v, i) => {
+    const x = (i / (values.length - 1)) * w;
+    const y = h - 4 - ((v - min) / span) * (h - 8);
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  });
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.lineTo(w, h); ctx.lineTo(0, h); ctx.closePath();
+  ctx.fillStyle = color + "22";
+  ctx.fill();
+}
+
+function switchTab(tab) {
+  if (activeTab === "assistant" && tab !== "assistant" && chatSessionOpen) {
+    unloadAssistant(true);
+  }
+  activeTab = tab;
+  document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
+  document.querySelectorAll(".view").forEach(v => v.classList.toggle("active", v.id === "view-" + tab));
+  if (tab === "assistant" && !chatSessionOpen) {
+    openAssistant();
+  }
+  if (latestState) renderState(latestState);
+}
+document.querySelectorAll(".nav-btn").forEach(b => b.addEventListener("click", () => switchTab(b.dataset.tab)));
+
+async function openAssistant() {
+  chatSessionOpen = true;
+  const chip = document.getElementById("chat-engine-chip");
+  chip.textContent = "Engine: Checking GPU VRAM...";
+  try {
+    const r = await apiPost("/api/assistant/open");
+    chip.textContent = r.allowed
+      ? `Engine: GPU (${r.worker?.model_name || "loaded"})`
+      : `Engine: Grounded (${r.reason})`;
+  } catch (err) {
+    chip.textContent = "Engine: Grounded fallback";
+  }
+}
+function unloadAssistant(silent = false) {
+  chatSessionOpen = false;
+  if (navigator.sendBeacon && silent) {
+    navigator.sendBeacon(`/api/assistant/close?token=${encodeURIComponent(TOKEN)}`, "{}");
+    return;
+  }
+  apiPost("/api/assistant/close").then(() => {
+    if (!silent) toast("GPU LLM unloaded (0 MB VRAM).");
+  }).catch(() => {});
+}
+window.addEventListener("pagehide", () => { if (chatSessionOpen) unloadAssistant(true); });
+
+document.querySelectorAll(".mode-btn").forEach(btn => {
+  btn.addEventListener("click", async () => {
+    try {
+      const r = await apiPost("/api/mode", { mode: btn.dataset.mode });
+      toast(`Protection mode switched to ${r.mode}`);
+    } catch (e) { toast("Mode switch failed: " + e.message); }
+  });
+});
+
+async function dismissAllAlerts() {
+  try {
+    const r = await apiPost("/api/alerts/dismiss", { all: true });
+    toast(`Dismissed ${r.updated || 0} alert(s).`);
+  } catch (e) { toast(e.message); }
+}
+
+async function setTag(tag) {
+  try { await apiPost("/api/tag", { tag }); toast(`Workload tag set to ${tag}`); }
+  catch (e) { toast(e.message); }
+}
+async function actAction(kind, actionId) {
+  try {
+    const r = await apiPost("/api/actions/" + kind, { action_id: actionId });
+    toast(`Action ${r.action_id}: ${r.status}`);
+  } catch (e) { toast("Failed: " + e.message); }
+}
+async function actAlert(kind, alertId) {
+  try {
+    await apiPost("/api/alerts/" + kind, { alert_id: alertId });
+    toast(kind === "dismiss" ? "Alert dismissed" : "Marked normal");
+  } catch (e) { toast(e.message); }
+}
+
+function appendChat(role, meta, text, proposals = []) {
+  const log = document.getElementById("chat-log");
+  const div = document.createElement("div");
+  div.className = "msg " + role;
+  let html = `<div class="meta">${esc(meta)}</div><div>${esc(text)}</div>`;
+  proposals.forEach(p => {
+    if (p.policy_status === "pending" && p.action_id) {
+      html += `<div class="proposal-card">
+        <div><strong>Proposed [${esc(p.action_id)}]:</strong> ${esc(p.action_type)} — ${esc(p.reason)}</div>
+        <div class="mono" style="font-size:11.5px;margin:4px 0;">${esc(JSON.stringify(p.target))}</div>
+        <div style="display:flex;gap:6px;margin-top:6px;">
+          <button class="btn success sm" onclick="actAction('approve','${esc(p.action_id)}')">Approve &amp; Execute</button>
+          <button class="btn danger sm" onclick="actAction('reject','${esc(p.action_id)}')">Reject</button>
+        </div>
+      </div>`;
+    } else {
+      html += `<div class="proposal-card" style="border-color:rgba(239,68,68,0.5);">Proposal ${esc(p.policy_status)}: ${esc(p.policy_reason)}</div>`;
+    }
+  });
+  div.innerHTML = html;
+  log.appendChild(div);
+  log.scrollTop = log.scrollHeight;
+}
+
+function sendQuick(text) {
+  document.getElementById("chat-input").value = text;
+  document.getElementById("chat-form").requestSubmit();
+}
+
+document.getElementById("chat-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const inp = document.getElementById("chat-input");
+  const btn = document.getElementById("chat-send");
+  const q = inp.value.trim();
+  if (!q) return;
+  inp.value = "";
+  appendChat("user", "You", q);
+  btn.disabled = true; btn.textContent = "Thinking...";
+  try {
+    const r = await apiPost("/api/assistant/ask", { question: q });
+    const badge = r.backend === "gpu" ? `Aurora-4B [GPU · ${r.latency_ms}ms]` : `Aurora [Grounded · ${r.latency_ms}ms]`;
+    appendChat("bot", badge, r.text, r.proposals || []);
+  } catch (err) {
+    appendChat("bot", "Aurora [Error]", err.message);
+  } finally {
+    btn.disabled = false; btn.textContent = "Send";
+    inp.focus();
+  }
+});
+
+document.getElementById("chat-unload-btn").addEventListener("click", () => unloadAssistant(false));
+document.getElementById("chat-clear-btn").addEventListener("click", () => {
+  document.getElementById("chat-log").innerHTML = "";
+});
+
+document.getElementById("llm-install-btn").addEventListener("click", async () => {
+  try {
+    const r = await apiPost("/api/llm/install", {
+      server: document.getElementById("llm-server-src").value,
+      model: document.getElementById("llm-model-src").value,
+      model_name: document.getElementById("llm-model-name").value,
+    });
+    toast(r.message || "Install started");
+  } catch (e) { toast(e.message); }
+});
+
+document.getElementById("proc-filter").addEventListener("input", () => latestState && renderActivity(latestState));
+document.getElementById("alert-filter").addEventListener("input", () => latestState && renderActivity(latestState));
+document.getElementById("alert-sev").addEventListener("change", () => latestState && renderActivity(latestState));
+
+function mergedProcs(snap) {
+  if (!snap) return [];
+  const byPid = new Map();
+  (snap.top_cpu_processes || []).forEach(p => byPid.set(p.pid, { pid: p.pid, name: p.name, cpu: p.cpu_pct, gpu: 0 }));
+  (snap.top_gpu_processes || []).forEach(p => {
+    const cur = byPid.get(p.pid) || { pid: p.pid, name: p.name, cpu: p.cpu_pct || 0, gpu: 0 };
+    cur.gpu = p.gpu_mb || 0;
+    byPid.set(p.pid, cur);
+  });
+  return Array.from(byPid.values()).sort((a, b) => (b.cpu - a.cpu) || (b.gpu - a.gpu));
+}
+
+function renderState(s) {
+  latestState = s;
+  const def = s.defense || {};
+  const snap = s.snapshot;
+
+  document.getElementById("machine-label").textContent = `${s.machine_id || "host"} · v2.0`;
+  document.getElementById("uptime-label").textContent = fmtUptime(s.uptime_seconds);
+  document.getElementById("rss-label").textContent = `${s.aurora_rss_mb} / ${s.aurora_rss_budget_mb} MB`;
+  const rssPct = Math.min(100, (s.aurora_rss_mb / Math.max(s.aurora_rss_budget_mb, 1)) * 100);
+  const rssFill = document.getElementById("rss-fill");
+  rssFill.style.width = rssPct + "%";
+  rssFill.style.background = rssPct > 85 ? "var(--red)" : (rssPct > 65 ? "var(--amber)" : "var(--green)");
+
+  const mode = (def.mode || "OBSERVE").toLowerCase();
+  document.querySelectorAll(".mode-btn").forEach(b => {
+    b.className = "mode-btn" + (b.dataset.mode === mode ? (" active " + mode) : "");
+  });
+
+  const dot = document.getElementById("status-dot");
+  dot.className = "dot" + ((s.incidents || []).length > 0 ? " crit" : ((s.warnings || []).length ? " warn" : ""));
+  document.getElementById("beh-label").textContent = `Status: ${def.behavioral_status || "normal"}`;
+  document.getElementById("wl-chip").textContent = `Workload: ${def.workload || "idle"} (${Math.round((def.workload_confidence || 0) * 100)}%)`;
+  document.getElementById("nav-wl").textContent = def.workload || "idle";
+  document.getElementById("modb-chip").textContent = s.module_b?.active ? `File Monitor: Active (${s.module_b.watched_roots})` : "File Monitor: Standby";
+
+  const incCount = (s.incidents || []).length;
+  const navInc = document.getElementById("nav-inc");
+  navInc.textContent = incCount;
+  navInc.className = "pill-count" + (incCount > 0 ? " crit" : "");
+  document.getElementById("nav-alerts").textContent = (s.alerts || []).length;
+  document.getElementById("nav-llm").textContent = s.assistant?.running ? "GPU ON" : "0 MB";
+  document.getElementById("nav-ml").textContent = def.ml_status?.state === "active" ? "ACTIVE" : "BASE";
+
+  const wb = document.getElementById("warn-banner");
+  if (s.warnings && s.warnings.length) {
+    wb.textContent = s.warnings[s.warnings.length - 1];
+    wb.classList.add("show");
+  } else {
+    wb.classList.remove("show");
+  }
+
+  if (snap) {
+    document.getElementById("cpu-val").textContent = `${snap.cpu_pct}%`;
+    document.getElementById("cpu-temp").textContent = snap.cpu_temp_c != null ? `${snap.cpu_temp_c.toFixed(1)}°C` : "Temp N/A";
+    document.getElementById("cpu-sub").textContent = `${(snap.cpu_per_core || []).length} logical cores`;
+    drawSpark("spark-cpu", s.history?.cpu || [], "#38bdf8");
+
+    document.getElementById("gpu-val").textContent = snap.gpu_util_pct != null ? `${snap.gpu_util_pct.toFixed(1)}%` : "N/A";
+    document.getElementById("gpu-temp").textContent = snap.gpu_temp_c != null ? `${snap.gpu_temp_c.toFixed(0)}°C · ${(snap.gpu_power_w || 0).toFixed(0)}W` : "--";
+    document.getElementById("gpu-sub").textContent = snap.gpu_mem_total_mb ? `VRAM ${snap.gpu_mem_used_mb} / ${snap.gpu_mem_total_mb} MB` : "No dedicated GPU";
+    drawSpark("spark-gpu", s.history?.gpu || [], "#10b981");
+
+    document.getElementById("ram-pct").textContent = `${snap.ram_pct}%`;
+    document.getElementById("ram-val").textContent = `${(snap.ram_used_mb / 1024).toFixed(1)} GB`;
+    document.getElementById("ram-sub").textContent = `of ${(snap.ram_total_mb / 1024).toFixed(1)} GB total`;
+    document.getElementById("ram-bar").style.width = `${snap.ram_pct}%`;
+
+    document.getElementById("disk-pct").textContent = `${snap.disk_pct}%`;
+    document.getElementById("disk-val").textContent = `${snap.disk_free_gb} GB`;
+    document.getElementById("disk-sub").textContent = `free of ${snap.disk_total_gb} GB`;
+    document.getElementById("disk-bar").style.width = `${snap.disk_pct}%`;
+
+    document.getElementById("net-val").textContent = `${snap.bandwidth_kbps} kbps`;
+    drawSpark("spark-net", s.history?.net || [], "#a78bfa");
+  }
+
+  if (activeTab === "overview") renderOverview(s);
+  if (activeTab === "incidents") renderIncidents(s);
+  if (activeTab === "activity") renderActivity(s);
+  if (activeTab === "assistant") renderAssistantMeta(s);
+  if (activeTab === "system") renderSystem(s);
+}
+
+function renderOverview(s) {
+  const procs = mergedProcs(s.snapshot).slice(0, 8);
+  document.getElementById("proc-count").textContent = `${procs.length} shown`;
+  document.getElementById("ov-procs").innerHTML = procs.length
+    ? procs.map(p => `<tr><td class="mono">${p.pid}</td><td>${esc(p.name)}</td><td class="mono">${p.cpu.toFixed(1)}%</td><td class="mono">${p.gpu ? p.gpu.toFixed(0) : "—"}</td></tr>`).join("")
+    : `<tr><td colspan="4" class="empty">Waiting for telemetry...</td></tr>`;
+
+  const incs = (s.incidents || []).slice(0, 4);
+  const alerts = (s.alerts || []).slice(0, 5);
+  let html = "";
+  if (incs.length) {
+    html += incs.map(i => `<div class="inc-item" onclick="selectedIncidentId='${esc(i.id)}';switchTab('incidents')">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <span class="sev ${esc(i.severity)}">${esc(i.severity)} · ${Math.round(i.confidence * 100)}%</span>
+        <span class="mono" style="font-size:11px;color:var(--muted);">${esc(i.short_id)}</span>
+      </div>
+      <div style="margin-top:5px;font-weight:600;">${esc(i.title)}</div>
+    </div>`).join("");
+  } else if (alerts.length) {
+    html += alerts.map(a => `<div style="display:flex;justify-content:space-between;padding:7px 2px;border-bottom:1px solid rgba(30,47,79,0.5);">
+      <span><span class="sev ${esc(a.severity)}">${esc(a.severity)}</span> ${esc(a.title)}</span>
+      <span class="mono" style="color:var(--muted);font-size:11.5px;">${fmtTime(a.timestamp)}</span>
+    </div>`).join("");
+  } else {
+    html = `<div class="empty">All quiet — 0 active incidents and 0 recent alerts.</div>`;
+  }
+  document.getElementById("ov-incidents").innerHTML = html;
+}
+
+function fmtWorkload(wl) {
+  if (!wl) return "unknown";
+  if (typeof wl === "string") return wl;
+  const lbl = wl.label || "unknown";
+  return wl.confidence != null ? `${lbl} (${Math.round(wl.confidence * 100)}%)` : lbl;
+}
+function fmtSource(src) {
+  const labels = {
+    process_behavior: "Process Behavior",
+    network_behavior: "Network",
+    file_monitor: "File Monitor",
+    event_log: "Event Log",
+    ml_anomaly: "ML Anomaly",
+    baseline_deviation: "Baseline Drift",
+    temporal: "Temporal",
+  };
+  return labels[src] || src;
+}
+async function actIncident(kind, incId) {
+  try {
+    await apiPost("/api/incidents/" + kind, { incident_id: incId });
+    toast(kind === "normal" ? "Incident marked normal" : "Incident dismissed");
+  } catch (e) { toast(e.message); }
+}
+async function dismissAllIncidents() {
+  try {
+    const r = await apiPost("/api/incidents/dismiss", { all: true });
+    toast(`Dismissed ${r.updated || 0} incident(s).`);
+  } catch (e) { toast(e.message); }
+}
+
+function renderIncidents(s) {
+  const incs = s.incidents || [];
+  document.getElementById("inc-total").textContent = `${incs.length}`;
+  const clearBtn = document.getElementById("inc-clear-all");
+  if (clearBtn) clearBtn.style.display = incs.length ? "inline-block" : "none";
+  const list = document.getElementById("inc-list");
+  if (!incs.length) {
+    list.innerHTML = `<div class="empty">System clean — 0 open security incidents.</div>`;
+    document.getElementById("inc-detail").innerHTML = `<div class="empty">No active incidents to inspect. Correlated threats from process, file, network, or event-log sensors will appear here.</div>`;
+  } else {
+    if (!selectedIncidentId || !incs.some(i => i.id === selectedIncidentId)) selectedIncidentId = incs[0].id;
+    list.innerHTML = incs.map(i => `<div class="inc-item ${i.id === selectedIncidentId ? "selected" : ""}" onclick="selectedIncidentId='${esc(i.id)}';renderIncidents(latestState)">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+        <span class="sev ${esc(i.severity)}">${esc(i.severity)} · ${Math.round(i.confidence * 100)}%</span>
+        <span class="mono" style="font-size:11px;color:var(--muted);">${fmtTime(i.timestamp)}</span>
+      </div>
+      <div style="margin-top:6px;font-weight:600;line-height:1.35;">${esc(i.title)}</div>
+      <div style="margin-top:5px;font-size:11.5px;color:var(--muted);">
+        ${(i.sources || []).map(src => `<span class="src-pill">${esc(fmtSource(src))}</span>`).join("")}
+      </div>
+      <div style="margin-top:4px;font-size:11.5px;color:var(--muted);">Workload: ${esc(fmtWorkload(i.workload))}</div>
+    </div>`).join("");
+
+    const cur = incs.find(i => i.id === selectedIncidentId);
+    if (cur) {
+      const proc = cur.process || {};
+      const procTitle = proc.name ? `${proc.name}${proc.pid ? " (PID " + proc.pid + ")" : ""}` : "System-wide (no single process)";
+      const rec = cur.recommended_response || {};
+      const recText = rec.action_type && rec.action_type !== "none"
+        ? `<strong>${esc(rec.action_type)}</strong> — ${esc(rec.reason || "")}`
+        : `Observe & inspect only — ${esc(rec.reason || "No automated containment required.")}`;
+      const filesHtml = (cur.related_files || []).length
+        ? `<div class="fact-box"><div class="fact-label">Related Files</div><div class="fact-val mono" style="font-size:12px;">${cur.related_files.map(esc).join("<br/>")}</div></div>`
+        : "";
+      const netHtml = (cur.related_network || []).length
+        ? `<div class="fact-box"><div class="fact-label">Network Endpoints</div><div class="fact-val mono" style="font-size:12px;">${cur.related_network.map(esc).join("<br/>")}</div></div>`
+        : "";
+
+      document.getElementById("inc-detail").innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;">
+          <div style="min-width:0;flex:1;">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+              <span class="sev ${esc(cur.severity)}">${esc(cur.severity)} · ${Math.round(cur.confidence * 100)}% confidence</span>
+              <span class="mono" style="font-size:11.5px;color:var(--muted);">ID ${esc(cur.short_id)} · ${fmtTime(cur.timestamp)}</span>
+            </div>
+            <div style="font-weight:700;font-size:15.5px;line-height:1.35;">${esc(cur.title)}</div>
+          </div>
+          <div style="display:flex;gap:6px;flex-shrink:0;">
+            <button class="btn sm" onclick="actIncident('normal','${esc(cur.id)}')">Mark Normal</button>
+            <button class="btn sm" onclick="actIncident('dismiss','${esc(cur.id)}')">Dismiss</button>
+          </div>
+        </div>
+
+        <div style="margin-top:10px;line-height:1.55;color:#cbd5e1;font-size:13px;">${esc(cur.explanation)}</div>
+
+        <div class="fact-grid">
+          <div class="fact-box">
+            <div class="fact-label">Process</div>
+            <div class="fact-val">${esc(procTitle)}</div>
+            ${proc.exe_path ? `<div class="mono" style="font-size:11px;color:var(--muted);margin-top:4px;">${esc(proc.exe_path)}</div>` : ""}
+          </div>
+          <div class="fact-box">
+            <div class="fact-label">Active Workload</div>
+            <div class="fact-val">${esc(fmtWorkload(cur.workload))}</div>
+            <div style="font-size:11.5px;color:var(--muted);margin-top:4px;">Persistence: ${esc(cur.duration_seconds ?? 0)}s (${esc(cur.signal_count ?? 1)} signals)</div>
+          </div>
+          <div class="fact-box">
+            <div class="fact-label">Contributing Sensors</div>
+            <div style="margin-top:2px;">${(cur.sources || []).map(src => `<span class="src-pill">${esc(fmtSource(src))}</span>`).join("")}</div>
+          </div>
+          ${filesHtml}
+          ${netHtml}
+        </div>
+
+        <div class="rec-banner">
+          <div class="fact-label" style="color:#7dd3fc;">Recommended Action</div>
+          <div>${recText}</div>
+        </div>
+
+        <details class="raw-tech">
+          <summary>Show raw technical evidence</summary>
+          <pre>${esc(JSON.stringify({ process: cur.process, rules: cur.detection_rules, recommended: cur.recommended_response, timeline: cur.timeline }, null, 2))}</pre>
+        </details>`;
+    }
+  }
+
+  const actions = s.actions || [];
+  document.getElementById("actions-list").innerHTML = actions.length
+    ? actions.map(a => `<div class="inc-item" style="cursor:default;">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <strong>${esc(a.action_type)} <span class="mono" style="color:var(--muted);">[${esc(a.action_id)}]</span></strong>
+          <span class="sev ${a.status === "pending" ? "warning" : (a.status === "executed" ? "info" : "low")}">${esc(a.status)}</span>
+        </div>
+        <div class="mono" style="font-size:11.5px;color:var(--muted);margin:4px 0;">${esc(JSON.stringify(a.target))}</div>
+        <div style="font-size:12px;margin-bottom:6px;">${esc(a.justification || a.result || "")}</div>
+        <div style="display:flex;gap:6px;">
+          ${a.status === "pending" ? `<button class="btn success sm" onclick="actAction('approve','${esc(a.action_id)}')">Approve</button><button class="btn danger sm" onclick="actAction('reject','${esc(a.action_id)}')">Reject</button>` : ""}
+          ${a.status === "executed" && a.reversible ? `<button class="btn sm" onclick="actAction('undo','${esc(a.action_id)}')">Undo</button>` : ""}
+        </div>
+      </div>`).join("")
+    : `<div class="empty">No containment actions recorded yet.</div>`;
+}
+
+function renderActivity(s) {
+  const pf = document.getElementById("proc-filter").value.trim().toLowerCase();
+  const procs = mergedProcs(s.snapshot).filter(p => !pf || p.name.toLowerCase().includes(pf) || String(p.pid).includes(pf));
+  document.getElementById("full-procs").innerHTML = procs.length
+    ? procs.map(p => `<tr><td class="mono">${p.pid}</td><td>${esc(p.name)}</td><td class="mono">${p.cpu.toFixed(1)}%</td><td class="mono">${p.gpu ? p.gpu.toFixed(0) : "—"}</td></tr>`).join("")
+    : `<tr><td colspan="4" class="empty">No matching processes.</td></tr>`;
+
+  const af = document.getElementById("alert-filter").value.trim().toLowerCase();
+  const sev = document.getElementById("alert-sev").value;
+  const alerts = (s.alerts || []).filter(a => (sev === "all" || a.severity === sev) && (!af || a.title.toLowerCase().includes(af) || a.path.toLowerCase().includes(af)));
+  const clearAlertsBtn = document.getElementById("alerts-clear-all");
+  if (clearAlertsBtn) clearAlertsBtn.style.display = (s.alerts || []).length ? "inline-block" : "none";
+  document.getElementById("full-alerts").innerHTML = alerts.length
+    ? alerts.slice(0, 60).map(a => `<tr>
+        <td class="mono nowrap" style="color:var(--muted);">${fmtTime(a.timestamp)}</td>
+        <td class="nowrap"><span class="sev ${esc(a.severity)}">${esc(a.severity)}</span></td>
+        <td style="min-width:180px;"><div>${esc(a.title)}</div><div class="mono" style="font-size:11px;color:var(--muted);">${esc(a.path || a.module)}</div></td>
+        <td class="nowrap">
+          <button class="btn sm" onclick="actAlert('normal','${esc(a.id)}')">Normal</button>
+          <button class="btn sm" onclick="actAlert('dismiss','${esc(a.id)}')">Dismiss</button>
+        </td>
+      </tr>`).join("")
+    : `<tr><td colspan="4" class="empty">No active alerts.</td></tr>`;
+}
+
+function renderAssistantMeta(s) {
+  const a = s.assistant || {};
+  document.getElementById("chat-engine-chip").textContent = a.running
+    ? `Engine: GPU (${a.model_name || "active"} · ${a.host_rss_mb || 0} MB RAM)`
+    : `Engine: Grounded (${a.reason || "0 MB VRAM"})`;
+  document.getElementById("chat-vram-chip").textContent = a.vram_free_mb != null
+    ? `Free VRAM: ${a.vram_free_mb} MB`
+    : "No NVIDIA GPU detected";
+}
+
+function renderSystem(s) {
+  const friendlyNames = {
+    collector: "Telemetry Collector",
+    sensor_nvml: "NVIDIA GPU (NVML)",
+    sensor_lhm: "CPU Temp (LibreHardwareMonitor)",
+    ml_engine: "ML Detection Engine",
+    process_tracker: "Process Tracker",
+    network_tracker: "Network Tracker",
+    defense_engine: "Defense Engine",
+    file_monitor: "File Monitor",
+    eventlog_monitor: "Windows Event Log",
+    llm_worker: "Aurora-4B GPU Worker",
+  };
+  const reg = s.health?.registry || {};
+  const rows = Object.entries(reg).map(([key, v]) => {
+    const name = friendlyNames[key] || key;
+    const rawState = (v.state || "unknown").toLowerCase();
+    let badge = rawState.toUpperCase();
+    let cls = "ok";
+    let detail = v.last_error || "Running normally";
+
+    if (key === "sensor_lhm" && rawState !== "healthy") {
+      badge = "OPTIONAL";
+      cls = "neutral";
+      detail = "Optional third-party tool not running — GPU temp works via NVML.";
+    } else if (key === "eventlog_monitor" && rawState !== "healthy") {
+      badge = "NEEDS ADMIN";
+      cls = "warning";
+      detail = "Run Aurora as Administrator to subscribe to Windows Security Event Logs.";
+    } else if (key === "llm_worker" && (rawState === "stopped" || rawState === "starting")) {
+      badge = "STANDBY";
+      cls = "neutral";
+      detail = "Unloaded (0 MB VRAM) — loads on demand when Aurora-4B Chat opens.";
+    } else if (rawState === "healthy" || rawState === "running") {
+      badge = "HEALTHY";
+      cls = "ok";
+      detail = "Operating normally";
+    } else if (rawState === "failed") {
+      cls = "critical";
+    } else {
+      cls = "warning";
+    }
+    return [name, badge, cls, detail];
+  });
+  document.getElementById("health-list").innerHTML = `<table><thead><tr><th>Component</th><th>Status</th><th>Details</th></tr></thead><tbody>` +
+    rows.map(([n, badge, cls, d]) => `<tr><td class="nowrap" style="font-weight:600;padding-right:16px;">${esc(n)}</td><td class="nowrap" style="padding-right:16px;"><span class="sev ${cls}">${esc(badge)}</span></td><td style="color:var(--muted);">${esc(d)}</td></tr>`).join("") +
+    `</tbody></table>`;
+
+  const models = Object.entries(s.models || {});
+  document.getElementById("models-list").innerHTML = models.length
+    ? `<table><thead><tr><th>Model</th><th>Version</th><th>SHA-256</th></tr></thead><tbody>` +
+      models.map(([name, info]) => `<tr><td class="mono">${esc(name)}</td><td class="mono">${esc(info.active_version || "none")}</td><td><span class="sev ${info.verified ? "low" : "critical"}">${info.verified ? "VERIFIED" : "FAIL"}</span></td></tr>`).join("") +
+      `</tbody></table>`
+    : `<div class="empty">No local ML models trained yet (run: aurora train).</div>`;
+
+  const llm = s.llm_install || {};
+  const job = llm.install_job || {};
+  document.getElementById("llm-status-box").innerHTML = llm.installed && llm.verified
+    ? `Installed &amp; SHA-256 verified: <strong class="mono">${esc(llm.model_name)}</strong> (${llm.model_size_mb} MB)`
+    : `Status: ${esc(llm.error || "Not installed")} ${job.message ? " · " + esc(job.message) : ""} ${job.error ? " · Error: " + esc(job.error) : ""}`;
+}
+
+function connectStream() {
+  if (eventSource) eventSource.close();
+  eventSource = new EventSource(`/api/stream?token=${encodeURIComponent(TOKEN)}`);
+  eventSource.addEventListener("state", (ev) => {
+    document.getElementById("conn-state").textContent = "Live Stream";
+    try { renderState(JSON.parse(ev.data)); } catch (_) {}
+  });
+  eventSource.onerror = () => {
+    document.getElementById("conn-state").textContent = "Reconnecting...";
+  };
+}
+
+switchTab(activeTab);
+connectStream();
+</script>
+</body>
+</html>

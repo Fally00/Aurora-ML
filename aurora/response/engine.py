@@ -245,6 +245,112 @@ class ResponseEngine:
         # decision.outcome == "execute" (AUTO policy satisfied)
         return decision, self._execute_and_record(action_record, actor="aurora-auto")
 
+    def propose_action(
+        self,
+        *,
+        incident_id: str,
+        action_type: str,
+        target: dict[str, Any],
+        justification: str,
+        actor: str = "assistant",
+    ) -> tuple[PolicyDecision, Optional[ActionRecord]]:
+        """Validate and queue a reversible action proposal for explicit operator approval.
+
+        Never executes immediately — always passes through ``SafetyPolicy`` and
+        requires ``approve_action()`` before touching the host.
+        """
+        existing_inc = self._incidents.get_incident(incident_id)
+        if existing_inc is not None:
+            eval_inc = Incident(
+                id=existing_inc.id,
+                title=existing_inc.title,
+                severity=existing_inc.severity,
+                confidence=max(existing_inc.confidence, self.policy.assist_confidence_threshold),
+                sources=list(existing_inc.sources) or ["file_monitor"],
+                process_info=dict(existing_inc.process_info),
+                related_files=list(existing_inc.related_files),
+                related_network=list(existing_inc.related_network),
+                recommended_response={
+                    "action_type": action_type,
+                    "target": dict(target),
+                    "reason": justification,
+                },
+                evidence_snapshot=dict(existing_inc.evidence_snapshot),
+            )
+        else:
+            # Explicit operator/assistant target without a prior correlated incident still
+            # undergoes every immutable OS allowlist & action-type check.
+            eval_inc = Incident(
+                id=incident_id,
+                title=f"Proposed {action_type}",
+                severity="warning",
+                confidence=self.policy.assist_confidence_threshold,
+                sources=["file_monitor" if action_type == "quarantine_file" else "process_behavior"],
+                recommended_response={
+                    "action_type": action_type,
+                    "target": dict(target),
+                    "reason": justification,
+                },
+            )
+
+        decision = self.policy.evaluate(
+            eval_inc,
+            mode="ASSIST",
+            emergency_disabled=self.emergency_disabled,
+            explicit_approval=False,
+        )
+        if decision.outcome == "deny":
+            self.audit.append(
+                event_type="deny",
+                mode=self.mode,
+                actor=actor,
+                incident_id=incident_id,
+                action_type=action_type,
+                summary=f"Proposal denied: {decision.reason}",
+                details={"target": target, "checks_failed": decision.checks_failed},
+            )
+            return decision, None
+
+        if decision.outcome == "abstain":
+            self.audit.append(
+                event_type="abstain",
+                mode=self.mode,
+                actor=actor,
+                incident_id=incident_id,
+                action_type=action_type,
+                summary=f"Proposal abstained: {decision.reason}",
+                details={"target": target, "checks_failed": decision.checks_failed},
+            )
+            return decision, None
+
+        existing = self._find_open_action(incident_id, action_type)
+        if existing is not None:
+            return decision, existing
+
+        record = ActionRecord(
+            incident_id=incident_id,
+            action_type=action_type,
+            target=dict(target),
+            justification=justification,
+            mode="ASSIST",
+            status="pending",
+            evidence_snapshot=dict(eval_inc.evidence_snapshot or {"proposed_by": actor, "target": target}),
+        )
+        self._save_action(record)
+        if existing_inc is not None:
+            self._incidents.update_response_status(incident_id, "pending_approval")
+        self.audit.append(
+            event_type="pending",
+            mode=self.mode,
+            actor=actor,
+            incident_id=incident_id,
+            action_id=record.action_id,
+            action_type=action_type,
+            summary=f"Assistant proposed {action_type}: {justification}",
+            details={"target": target},
+        )
+        return decision, record
+
     def approve_action(self, action_id_or_incident_id: str, *, actor: str = "operator") -> ActionRecord:
         """Explicitly approve and execute a pending ASSIST/downgraded action."""
         record = self.get_action(action_id_or_incident_id)

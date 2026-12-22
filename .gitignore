@@ -16,6 +16,7 @@ dist/
 # Environment
 .env
 .venv
+.venv-train
 venv/
 
 # IDE
@@ -47,7 +48,15 @@ Data/training/
 Data/benchmarks/
 Data/autonomy_mode.json
 Data/autonomy_disabled
+Data/llm/
+Data/llm_dataset/
+Data/llm_runs/
+Data/assistant_policy.json
+Data/ipc_state.json
+Data/webui_profile/
+Data/icons/
 Data/workload_tag.txt
+installer/aurora.ico
 
 # Logs
 *.log

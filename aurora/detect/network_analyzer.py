@@ -17,6 +17,19 @@ _BROWSER_NAMES = frozenset({
     "vivaldi.exe", "arc.exe", "safari", "chromium",
 })
 
+# Legitimate Windows cloud-sync, chat, IDE, and game launcher apps that maintain
+# regular HTTPS (443/80) heartbeats and multi-CDN fan-out. Still monitored if they
+# ever contact high-risk C2 ports or run from unusual paths.
+_KNOWN_HEARTBEAT_AND_CDN_APPS = frozenset({
+    "onedrive.exe", "discord.exe", "slack.exe", "teams.exe", "ms-teams.exe",
+    "spotify.exe", "steam.exe", "steamwebhelper.exe", "epicgameslauncher.exe",
+    "svchost.exe", "searchhost.exe", "widgets.exe", "code.exe", "antigravity.exe",
+    "cursor.exe", "githubdesktop.exe", "dropbox.exe", "googledrivefs.exe",
+    "aurora.exe", "auroragui.exe",
+})
+
+_STANDARD_WEB_PORTS = frozenset({80, 443})
+
 _SUSPICIOUS_EGRESS_PROCS = frozenset({
     "powershell.exe", "pwsh.exe", "cmd.exe", "wscript.exe", "cscript.exe",
     "mshta.exe", "regsvr32.exe", "rundll32.exe", "certutil.exe", "bitsadmin.exe",
@@ -73,6 +86,13 @@ class NetworkBehaviorAnalyzer:
             # 1. Scripting / LOLBin or unusual-path executable opening external connection
             if proc_name_l in _SUSPICIOUS_EGRESS_PROCS or is_unusual_exe_location(exe_path):
                 is_lolbin = proc_name_l in _SUSPICIOUS_EGRESS_PROCS
+                # During compile workload, standard HTTPS from PowerShell/cmd (pip, git, winget) is low-risk info.
+                compile_https = (
+                    workload == "compile"
+                    and proc_name_l in {"powershell.exe", "pwsh.exe", "cmd.exe"}
+                    and conn.remote_port in _STANDARD_WEB_PORTS
+                    and not is_unusual_exe_location(exe_path)
+                )
                 signals.append(
                     DetectionSignal(
                         source="network_behavior",
@@ -83,8 +103,8 @@ class NetworkBehaviorAnalyzer:
                             f"{', ' + exe_path if exe_path else ''}) established an external "
                             f"{conn.protocol.upper()} connection to {endpoint} during {workload}."
                         ),
-                        severity="warning",
-                        confidence=0.72 if is_lolbin else 0.65,
+                        severity="info" if compile_https else "warning",
+                        confidence=0.35 if compile_https else (0.72 if is_lolbin else 0.65),
                         workload=workload,
                         pid=conn.pid,
                         process_name=proc_name,
@@ -116,8 +136,15 @@ class NetworkBehaviorAnalyzer:
                     )
                 )
 
-            # 3. Track per-PID fan-out (excluding browsers)
-            if proc_name_l not in _BROWSER_NAMES:
+            # 3. Track per-PID fan-out & beaconing (excluding browsers, unattributed PID<=4/unknown sockets,
+            #    and known HTTPS heartbeat/CDN apps)
+            is_unattributed = conn.pid <= 4 or proc_name_l in {"unknown", "system", "system idle process"}
+            is_known_web_app = (
+                proc_name_l in _KNOWN_HEARTBEAT_AND_CDN_APPS
+                and conn.remote_port in _STANDARD_WEB_PORTS
+                and not is_unusual_exe_location(exe_path)
+            )
+            if not is_unattributed and proc_name_l not in _BROWSER_NAMES and not is_known_web_app:
                 bucket = self._recent_endpoints[conn.pid]
                 bucket.append((now, conn.remote_addr))
                 while bucket and (now - bucket[0][0]) > self._fanout_window:

@@ -423,12 +423,22 @@ class MetricsDB:
         return cursor.rowcount > 0
 
     def mark_alert_normal(self, alert_id: str) -> bool:
-        """Store user feedback that an alert was expected/normal."""
+        """Store user feedback that an alert was expected/normal (suppresses identical future repeats)."""
         cursor = self._get_conn().execute(
-            "UPDATE alerts SET marked_normal = 1 WHERE id = ?", (alert_id,)
+            "UPDATE alerts SET marked_normal = 1, dismissed = 1 WHERE id = ?", (alert_id,)
         )
         self._get_conn().commit()
         return cursor.rowcount > 0
+
+    def is_dedupe_key_normal(self, dedupe_key: str) -> bool:
+        """Return True if the operator previously marked this exact dedupe_key as normal."""
+        if not dedupe_key:
+            return False
+        row = self._get_conn().execute(
+            "SELECT 1 FROM alerts WHERE dedupe_key = ? AND marked_normal = 1 LIMIT 1",
+            (dedupe_key,),
+        ).fetchone()
+        return row is not None
 
     def record_file_observation(
         self,

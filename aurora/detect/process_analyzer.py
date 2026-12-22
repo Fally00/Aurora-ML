@@ -77,6 +77,20 @@ _BENIGN_COMPILE_PROCESSES = frozenset({
     "go.exe", "javac.exe",
 })
 
+# Known legitimate Windows, browser, IDE, security, and Aurora processes that naturally
+# burst CPU during idle/browsing (updates, AV scans, tab rendering, indexing).
+_KNOWN_BENIGN_BURST_PROCESSES = frozenset({
+    "system", "memory compression", "dwm.exe", "explorer.exe", "svchost.exe",
+    "msmpeng.exe", "nissrv.exe", "tiworker.exe", "trustedinstaller.exe",
+    "searchindexer.exe", "searchhost.exe", "runtimebroker.exe", "conhost.exe",
+    "windowsterminal.exe", "onedrive.exe", "chrome.exe", "msedge.exe",
+    "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe", "code.exe",
+    "antigravity.exe", "cursor.exe", "discord.exe", "spotify.exe", "steam.exe",
+    "steamwebhelper.exe", "aurora.exe", "auroragui.exe", "llama-server.exe",
+})
+
+_AURORA_SELF_BINARIES = frozenset({"aurora.exe", "auroragui.exe", "llama-server.exe"})
+
 
 def is_unusual_exe_location(exe_path: str) -> bool:
     if not exe_path:
@@ -172,7 +186,7 @@ class ProcessBehaviorAnalyzer:
                 )
 
         # B. Execution from unusual/temporary/user-writable drop location
-        if is_unusual_exe_location(proc.exe_path):
+        if is_unusual_exe_location(proc.exe_path) and name_l not in _AURORA_SELF_BINARIES:
             # During compilation, temporary build binaries can legitimately run in temp dirs;
             # downgrade confidence in compile workload unless it's a startup path.
             in_startup = "\\startup\\" in os.path.normcase(proc.exe_path).lower()
@@ -247,7 +261,7 @@ class ProcessBehaviorAnalyzer:
 
         # High CPU consumption by a process from an unusual path during quiet/browsing workloads.
         if workload in {"idle", "browsing"} and proc.cpu_percent >= 35.0:
-            if is_unusual_exe_location(proc.exe_path):
+            if is_unusual_exe_location(proc.exe_path) and name_l not in _AURORA_SELF_BINARIES:
                 found.append(
                     DetectionSignal(
                         source="process_behavior",
@@ -272,7 +286,12 @@ class ProcessBehaviorAnalyzer:
                         },
                     )
                 )
-            elif name_l in unfamiliar_set and name_l not in _BENIGN_COMPILE_PROCESSES:
+            elif (
+                proc.cpu_percent >= 50.0
+                and name_l in unfamiliar_set
+                and name_l not in _BENIGN_COMPILE_PROCESSES
+                and name_l not in _KNOWN_BENIGN_BURST_PROCESSES
+            ):
                 found.append(
                     DetectionSignal(
                         source="process_behavior",

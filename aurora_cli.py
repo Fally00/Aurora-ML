@@ -20,7 +20,9 @@ from rich.table import Table
 
 from config import (
     AUDIT_LOG_PATH,
+    AURORA_RSS_BUDGET_MB,
     DB_PATH,
+    LLM_DIR,
     MACHINE_ID,
     MODELS_DIR,
     VALID_WORKLOAD_TAGS,
@@ -29,15 +31,22 @@ from Core.alerts import Alert
 from Core.schema_v2 import SystemSnapshotV2
 from Data.collector_v2 import (
     get_collector_health,
+    get_gpu_vram_free_mb,
     get_sensor_health,
     run_collector,
     set_workload_tag,
 )
 from Data.file_monitor import FileMonitor
 from Data.storage import MetricsDB, get_db
+from aurora.assistant.installer import DEFAULT_MODEL_NAME, DEFAULT_MODEL_URL, LLMInstaller, LLMIntegrityError
+from aurora.assistant.policy import AssistantPolicy
+from aurora.assistant.service import AssistantService
 from aurora.engine import DefenseEngine
 from aurora.health import get_health_registry
 from aurora.incidents import IncidentManager
+from aurora.gui.desktop import open_desktop_window
+from aurora.gui.tray import WindowsTrayIcon
+from aurora.ipc import AuroraIPCClient, AuroraIPCServer
 from aurora.ml.registry import ArtifactIntegrityError, ModelRegistry
 from aurora.ml.training import (
     load_rows_from_csv,
@@ -48,7 +57,6 @@ from aurora.ml.training import (
 from aurora.response.audit import AuditLog
 from aurora.response.engine import ResponseEngine
 from aurora.response.policy import OperatingMode
-from aurora_ui import AuroraApp
 
 
 LOGGER = logging.getLogger("aurora")
@@ -136,12 +144,17 @@ def run(
     quiet: bool = False,
     *,
     plain: bool = False,
+    tui: bool = False,
+    tray: bool = True,
+    open_gui: bool = True,
+    tab: str = "overview",
     mode: OperatingMode = "OBSERVE",
 ) -> int:
     """Run telemetry, Module B, and the autonomous DefenseEngine until interrupted.
 
-    The Textual dashboard is the default; ``plain`` keeps the headless alert
-    stream available for scripts and background use.
+    Defaults to the lightweight engine + local IPC + Native Desktop GUI + Win32 tray.
+    Pass ``tui=True`` for the legacy Textual terminal dashboard or ``plain=True`` for
+    a headless console alert stream.
     """
     storage = get_db()
     if tag and not set_workload_tag(tag):
@@ -150,8 +163,10 @@ def run(
 
     if plain:
         return _run_plain(storage, quiet=quiet, mode=mode)
+    if tui:
+        return _run_dashboard(storage, mode=mode)
 
-    return _run_dashboard(storage, mode=mode)
+    return _run_engine(storage, mode=mode, tray=tray, open_gui=open_gui, tab=tab)
 
 
 def _create_defense_engine(storage: Any, *, mode: OperatingMode) -> Optional[DefenseEngine]:
@@ -161,7 +176,11 @@ def _create_defense_engine(storage: Any, *, mode: OperatingMode) -> Optional[Def
 
 @contextlib.contextmanager
 def _runtime_session(
-    storage: Any, *, quiet: bool, mode: OperatingMode
+    storage: Any,
+    *,
+    quiet: bool,
+    mode: OperatingMode,
+    extra_snapshot_hook: Optional[Callable[[SystemSnapshotV2], None]] = None,
 ) -> Iterator[tuple[threading.Event, threading.Event, FileMonitor, Optional[DefenseEngine]]]:
     """Start collector, Module B, and DefenseEngine threads with deterministic teardown."""
     stop_event = threading.Event()
@@ -172,9 +191,16 @@ def _runtime_session(
         monitor_kwargs["on_alert"] = defense_engine.submit_alert
         monitor_kwargs["enable_extended_event_logs"] = True
     monitor = FileMonitor(**monitor_kwargs)
+
+    def _dispatch_snapshot(snap: SystemSnapshotV2) -> None:
+        if defense_engine is not None:
+            defense_engine.submit_snapshot(snap)
+        if extra_snapshot_hook is not None:
+            extra_snapshot_hook(snap)
+
     collector_args: tuple[Any, ...] = (
-        (stop_event, quiet, collector_failed, defense_engine.submit_snapshot)
-        if defense_engine is not None
+        (stop_event, quiet, collector_failed, _dispatch_snapshot)
+        if (defense_engine is not None or extra_snapshot_hook is not None)
         else (stop_event, quiet, collector_failed)
     )
     collector_thread = threading.Thread(
@@ -273,10 +299,12 @@ def _recent_warnings() -> list[str]:
     return [f"{record.levelname[0]} {record.getMessage()[:60]}" for record in list(_LOG_CAPTURE.records)[-6:]]
 
 
-# ── Dashboard ───────────────────────────────────────────────────────────
+# ── Dashboard & Headless Engine / Tray ──────────────────────────────────
 
 def _run_dashboard(storage: Any, *, mode: OperatingMode = "OBSERVE") -> int:
-    """Run the Textual UI with background collection, monitoring, and DefenseEngine."""
+    """Run the legacy Textual TUI (lazy-imported only when explicitly requested)."""
+    from aurora_ui import AuroraApp
+
     with _runtime_session(storage, quiet=True, mode=mode) as (_, collector_failed, monitor, defense_engine):
         try:
             AuroraApp(
@@ -290,6 +318,106 @@ def _run_dashboard(storage: Any, *, mode: OperatingMode = "OBSERVE") -> int:
         except KeyboardInterrupt:
             pass
     return 1 if collector_failed.is_set() else 0
+
+
+def _run_engine(
+    storage: MetricsDB,
+    *,
+    mode: OperatingMode = "OBSERVE",
+    tray: bool = True,
+    open_gui: bool = False,
+    tab: str = "overview",
+) -> int:
+    """Run the always-on headless defense engine with loopback IPC + optional Win32 tray."""
+    existing = AuroraIPCClient.discover()
+    if existing is not None:
+        if open_gui:
+            open_desktop_window(existing.info.gui_url(tab=tab), blocking=False)
+            print(f"Connected to running Aurora engine (PID {existing.info.pid}) on {existing.info.base_url}")
+        else:
+            print(f"Aurora engine is already running (PID {existing.info.pid}) on {existing.info.base_url}")
+        return 0
+
+    shutdown_event = threading.Event()
+    ipc_holder: dict[str, Optional[AuroraIPCServer]] = {"server": None}
+
+    def _on_snap(snap: SystemSnapshotV2) -> None:
+        srv = ipc_holder.get("server")
+        if srv is not None:
+            srv.on_snapshot(snap)
+
+    with _runtime_session(storage, quiet=True, mode=mode, extra_snapshot_hook=_on_snap) as (
+        stop_event,
+        collector_failed,
+        monitor,
+        defense_engine,
+    ):
+        def _request_shutdown() -> None:
+            shutdown_event.set()
+            stop_event.set()
+
+        ipc = AuroraIPCServer(
+            storage,
+            defense_engine=defense_engine,
+            monitor=monitor,
+            machine_id=MACHINE_ID,
+            warning_provider=_recent_warnings,
+            on_shutdown=_request_shutdown,
+        )
+        ipc_holder["server"] = ipc
+        info = ipc.start()
+
+        def _tray_status() -> tuple[str, str]:
+            if defense_engine is None:
+                return "normal", "Aurora Defender — Running"
+            st = defense_engine.state_snapshot()
+            open_incs = len(defense_engine.incidents.get_incidents(limit=20, include_closed=False))
+            if st.emergency_disabled or open_incs > 0:
+                return "critical", f"Aurora [{st.mode}] — {open_incs} incident(s)"
+            if _recent_warnings():
+                return "warning", f"Aurora [{st.mode}] — {st.workload}"
+            return "normal", f"Aurora [{st.mode}] — {st.workload} (normal)"
+
+        tray_icon: Optional[WindowsTrayIcon] = None
+        if tray:
+            tray_icon = WindowsTrayIcon(
+                on_open_dashboard=lambda: open_desktop_window(info.gui_url(tab="overview"), blocking=False),
+                on_open_chat=lambda: open_desktop_window(info.gui_url(tab="assistant"), blocking=False),
+                on_set_mode=lambda m: defense_engine.response.set_mode(m, actor="tray") if defense_engine else None,
+                on_panic=lambda: defense_engine.response.emergency_disable(actor="tray") if defense_engine else None,
+                on_quit=_request_shutdown,
+                status_provider=_tray_status,
+            )
+            tray_icon.start()
+
+        if open_gui:
+            open_desktop_window(info.gui_url(tab=tab), blocking=False)
+
+        try:
+            while not shutdown_event.is_set() and not collector_failed.is_set():
+                shutdown_event.wait(0.5)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            if tray_icon is not None:
+                tray_icon.stop()
+            ipc.stop()
+    return 1 if collector_failed.is_set() else 0
+
+
+def cmd_stop() -> int:
+    """Stop a running background Aurora engine over authenticated loopback IPC."""
+    client = AuroraIPCClient.discover()
+    if client is None:
+        print("No running Aurora engine detected.")
+        return 0
+    try:
+        client.post("/api/shutdown")
+        print(f"Shutdown signal sent to Aurora engine (PID {client.info.pid}).")
+        return 0
+    except Exception as exc:
+        print(f"Could not stop Aurora engine: {exc}", file=sys.stderr)
+        return 1
 
 
 def _cli_console() -> Optional[Console]:
@@ -420,6 +548,10 @@ def _print_defense_and_db_summary(
     mode_label = f"PANIC/{resp.mode}" if resp.emergency_disabled else resp.mode
     print(f"  Protection mode:    {mode_label}")
     print(f"  Active ML models:   {', '.join(active_models) if active_models else 'none (baseline-only)'}")
+    llm_st = LLMInstaller(LLM_DIR).status()
+    llm_label = f"{llm_st.model_name} (verified)" if llm_st.verified else "not installed (grounded fallback)"
+    print(f"  Local GPU LLM:      {llm_label}")
+    print(f"  Host RAM budget:    < {AURORA_RSS_BUDGET_MB:.0f} MB (Aurora.exe; GPU worker tracked separately)")
     print(f"  Sensors:            collector={col_state}, nvml={nvml_state}, lhm={lhm_state}")
 
     print("\nDatabase")
@@ -673,6 +805,32 @@ def cmd_incidents(args: argparse.Namespace) -> int:
 
 
 def cmd_response(args: argparse.Namespace) -> int:
+    # Fast-path via loopback IPC if a live Aurora engine is actively running.
+    live_client = AuroraIPCClient.discover() if args.command in ("mode", "panic", "approve", "undo") else None
+    if live_client is not None:
+        try:
+            if args.command == "mode":
+                res = live_client.post("/api/mode", {"mode": args.value})
+                print(f"Protection mode set to {res['mode']}")
+                return 0
+            if args.command == "panic":
+                res = live_client.post("/api/panic", {"revert_active": bool(args.revert_active)})
+                print(
+                    f"Emergency autonomous disable active (OBSERVE forced; cancelled {res.get('cancelled', 0)} pending actions)."
+                )
+                return 0
+            if args.command == "approve":
+                res = live_client.post("/api/actions/approve", {"action_id": args.action_id})
+                print(f"Action {res['action_id']} -> {res['status']}")
+                return 0
+            if args.command == "undo":
+                res = live_client.post("/api/actions/undo", {"action_id": args.action_id})
+                print(f"Action {res['action_id']} reverted")
+                return 0
+        except Exception as exc:
+            print(f"{args.command.capitalize()} failed: {exc}", file=sys.stderr)
+            return 2
+
     storage = get_db()
     mgr = IncidentManager(storage)
     resp = ResponseEngine(storage=storage, incidents=mgr)
@@ -732,41 +890,186 @@ def cmd_health() -> int:
     return 0
 
 
+def cmd_llm(args: argparse.Namespace) -> int:
+    installer = LLMInstaller(args.llm_dir or LLM_DIR)
+    policy = AssistantPolicy.load()
+    if args.action == "status":
+        st = installer.status().to_dict()
+        st["free_vram_mb"] = get_gpu_vram_free_mb()
+        st["policy"] = policy.to_dict()
+        print(json.dumps(st, indent=2))
+        return 0
+    if args.action == "verify":
+        try:
+            manifest = installer.verify()
+            print(f"OK   {manifest['binary_file']} + {manifest['model_file']} (SHA-256 verified)")
+            return 0
+        except LLMIntegrityError as exc:
+            print(f"FAIL {exc}", file=sys.stderr)
+            return 1
+    if args.action == "install":
+        if not args.server:
+            print("Provide --server <path-or-https-url-to-llama-server.exe-or-zip>", file=sys.stderr)
+            return 2
+        try:
+            manifest = installer.install(
+                server_source=args.server,
+                model_source=args.model or DEFAULT_MODEL_URL,
+                model_filename=args.model_name or DEFAULT_MODEL_NAME,
+                expected_server_sha256=args.server_sha256,
+                expected_model_sha256=args.model_sha256,
+                progress=lambda msg: print(msg, flush=True),
+            )
+            print(json.dumps(manifest, indent=2))
+            return 0
+        except (OSError, ValueError, LLMIntegrityError) as exc:
+            print(f"LLM install failed: {exc}", file=sys.stderr)
+            return 2
+    if args.action == "uninstall":
+        removed = installer.uninstall()
+        print("Removed local LLM runtime and model." if removed else "No local LLM installation found.")
+        return 0
+    return 2
+
+
+def cmd_chat(args: argparse.Namespace) -> int:
+    """Standalone Aurora Assistant console; loads GPU worker on open and unloads on exit."""
+    storage = get_db()
+    service = AssistantService(storage, machine_id=MACHINE_ID)
+    decision = service.open_session()
+    try:
+        if args.ask:
+            reply = service.ask(args.ask)
+            print(f"[{reply.backend}] {reply.text}")
+            for prop in reply.proposals:
+                if prop.policy_status == "pending" and prop.action_id:
+                    print(f"PROPOSAL [{prop.action_id}] {prop.action_type}: {prop.reason}")
+            return 0
+
+        wt = service.worker_telemetry()
+        print("Aurora Assistant (Standalone)")
+        print("=============================")
+        if decision.allowed and wt.running:
+            print(f"Engine: GPU ({wt.model_name}) | Worker PID {wt.pid} ({wt.host_rss_mb:.0f} MB host RAM)")
+        else:
+            print(f"Engine: Grounded zero-weight mode ({decision.reason})")
+        print("Type a question, or /approve <id>, /reject <id>, /undo <id>, /unload, /exit")
+
+        while True:
+            try:
+                line = input("\nyou > ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                break
+            if not line:
+                continue
+            if line.lower() in {"/exit", "/quit", "exit", "quit"}:
+                break
+            if line.lower() == "/unload":
+                service.worker.unload(reason="operator_request")
+                print("aurora > LLM worker unloaded (0 MB VRAM).")
+                continue
+            if line.lower().startswith("/approve "):
+                aid = line.split(None, 1)[1].strip()
+                try:
+                    rec = service.approve(aid, actor="chat-cli")
+                    print(f"aurora > Executed [{rec.action_id}] {rec.action_type} -> {rec.status} (undo: /undo {rec.action_id})")
+                except (KeyError, ValueError, PermissionError) as exc:
+                    print(f"aurora > Approve failed: {exc}")
+                continue
+            if line.lower().startswith("/reject "):
+                aid = line.split(None, 1)[1].strip()
+                try:
+                    rec = service.reject(aid, actor="chat-cli")
+                    print(f"aurora > Rejected [{rec.action_id}].")
+                except KeyError as exc:
+                    print(f"aurora > Reject failed: {exc}")
+                continue
+            if line.lower().startswith("/undo "):
+                aid = line.split(None, 1)[1].strip()
+                try:
+                    rec = service.undo(aid, actor="chat-cli")
+                    print(f"aurora > Reverted [{rec.action_id}] {rec.action_type}.")
+                except (KeyError, ValueError, OSError, RuntimeError) as exc:
+                    print(f"aurora > Undo failed: {exc}")
+                continue
+
+            reply = service.ask(line)
+            print(f"aurora [{reply.backend}] > {reply.text}")
+            for prop in reply.proposals:
+                if prop.policy_status == "pending" and prop.action_id:
+                    print(f"  PROPOSAL [{prop.action_id}] {prop.action_type}: {prop.reason}")
+                    print(f"  Run '/approve {prop.action_id}' to execute or '/reject {prop.action_id}' to dismiss.")
+                else:
+                    print(f"  Proposal {prop.policy_status}: {prop.policy_reason}")
+        return 0
+    finally:
+        service.close_session()
+        storage.close()
+
+
 def main(argv: list[str] | None = None) -> int:
     epilog = (
         "Examples:\n"
-        "  aurora                                  Launch live security dashboard (OBSERVE mode)\n"
-        "  aurora run --mode assist --tag compile  Launch in ASSIST mode with workload tag\n"
+        "  aurora                                  Launch Aurora engine + tray + native Desktop GUI\n"
+        "  aurora ui [--tab assistant]             Open Desktop GUI (reuses running tray engine)\n"
+        "  aurora engine --tray --mode assist      Run headless background engine in system tray\n"
+        "  aurora stop                             Gracefully stop the background Aurora engine\n"
+        "  aurora run --tui                        Open legacy Textual terminal dashboard\n"
         "  aurora status                           Show latest metrics, ML models, and DB counts\n"
         "  aurora train --model-type all           Train local anomaly & workload models\n"
         "  aurora models list | verify | rollback  Manage SHA-256-verified local models\n"
         "  aurora incidents --inspect <id>         Show full incident explanation & evidence\n"
+        "  aurora chat                             Open standalone on-demand GPU assistant console\n"
+        "  aurora llm status | verify | install    Manage pinned SHA-256 GPU LLM runtime & GGUF\n"
         "  aurora approve <id> | undo <id>         Approve or revert a containment action\n"
         "  aurora panic                            Emergency disable autonomous actions\n"
         "  aurora audit --verify                   Verify SHA-256 response audit chain\n"
     )
     parser = argparse.ArgumentParser(
         prog="aurora",
-        description="Aurora — local, workload-aware, ML-driven Windows endpoint defender",
+        description="Aurora - local, workload-aware, ML-driven Windows endpoint defender",
         epilog=epilog,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     subparsers = parser.add_subparsers(dest="command")
 
-    run_parser = subparsers.add_parser("run", help="collect telemetry, run ML defense, and open dashboard (default)")
+    run_parser = subparsers.add_parser("run", help="start Aurora engine + native Desktop GUI (default)")
     run_parser.add_argument("--tag", choices=sorted(VALID_WORKLOAD_TAGS), help="workload tag override")
     run_parser.add_argument("--quiet", action="store_true", help="suppress collector sample output")
     run_parser.add_argument(
         "--plain",
         action="store_true",
-        help="headless mode: print one alert per line (no dashboard)",
+        help="headless mode: print one alert per line (no GUI)",
     )
+    run_parser.add_argument(
+        "--tui",
+        action="store_true",
+        help="launch legacy Textual terminal dashboard instead of Desktop GUI",
+    )
+    run_parser.add_argument("--no-tray", action="store_true", help="disable Windows system tray icon")
     run_parser.add_argument(
         "--mode",
         choices=["observe", "assist", "auto"],
         default="observe",
         help="autonomous response operating mode (default: observe)",
     )
+
+    ui_parser = subparsers.add_parser("ui", help="open native Aurora Desktop GUI (connects to running engine)")
+    ui_parser.add_argument(
+        "--tab",
+        choices=["overview", "incidents", "activity", "assistant", "system"],
+        default="overview",
+        help="initial GUI view",
+    )
+    ui_parser.add_argument("--mode", choices=["observe", "assist", "auto"], default="observe")
+
+    eng_parser = subparsers.add_parser("engine", help="run always-on headless defense engine (+ optional tray)")
+    eng_parser.add_argument("--mode", choices=["observe", "assist", "auto"], default="observe")
+    eng_parser.add_argument("--tag", choices=sorted(VALID_WORKLOAD_TAGS), help="workload tag override")
+    eng_parser.add_argument("--no-tray", action="store_true", help="run purely headless without system tray icon")
+
+    subparsers.add_parser("stop", help="stop a running background Aurora engine cleanly")
 
     alerts_parser = subparsers.add_parser("alerts", help="print recent alerts from SQLite")
     alerts_parser.add_argument("--limit", type=int, default=20, help="number of recent alerts")
@@ -808,13 +1111,26 @@ def main(argv: list[str] | None = None) -> int:
     audit_parser.add_argument("--verify", action="store_true", help="verify SHA-256 hash chain integrity")
     audit_parser.add_argument("--path", type=Path, default=None)
 
+    chat_parser = subparsers.add_parser("chat", help="open standalone Aurora Assistant console (loads GPU LLM on demand)")
+    chat_parser.add_argument("--ask", type=str, default=None, help="ask one question and exit (unloads immediately)")
+
+    llm_parser = subparsers.add_parser("llm", help="install, inspect, verify, or remove local GPU LLM runtime & GGUF")
+    llm_parser.add_argument("action", choices=["status", "verify", "install", "uninstall"], nargs="?", default="status")
+    llm_parser.add_argument("--server", type=str, default=None, help="local path or HTTPS URL to CUDA llama-server.exe or zip")
+    llm_parser.add_argument("--model", type=str, default=None, help="local path or HTTPS URL to GGUF model")
+    llm_parser.add_argument("--model-name", type=str, default=None, help="target GGUF filename")
+    llm_parser.add_argument("--server-sha256", type=str, default=None, help="expected SHA-256 pin for llama-server.exe")
+    llm_parser.add_argument("--model-sha256", type=str, default=None, help="expected SHA-256 pin for GGUF model")
+    llm_parser.add_argument("--llm-dir", type=Path, default=None)
+
     command_args = list(sys.argv[1:] if argv is None else argv)
     if not command_args or (command_args[0].startswith("-") and command_args[0] not in {"-h", "--help"}):
         command_args.insert(0, "run")
     args = parser.parse_args(command_args)
     is_run = args.command in (None, "run")
     is_plain = bool(getattr(args, "plain", False))
-    _configure_logging(dashboard=is_run and not is_plain)
+    is_bg = args.command in ("ui", "engine") or (is_run and not is_plain)
+    _configure_logging(dashboard=is_bg)
 
     if is_run:
         mode_val: OperatingMode = str(getattr(args, "mode", "observe")).upper()  # type: ignore[assignment]
@@ -822,8 +1138,25 @@ def main(argv: list[str] | None = None) -> int:
             tag=getattr(args, "tag", None),
             quiet=True if not is_plain else bool(getattr(args, "quiet", False)),
             plain=is_plain,
+            tui=bool(getattr(args, "tui", False)),
+            tray=not bool(getattr(args, "no_tray", False)),
+            open_gui=True,
             mode=mode_val,
         )
+    if args.command == "ui":
+        mode_ui: OperatingMode = str(getattr(args, "mode", "observe")).upper()  # type: ignore[assignment]
+        return run(quiet=True, tray=True, open_gui=True, tab=str(args.tab), mode=mode_ui)
+    if args.command == "engine":
+        mode_eng: OperatingMode = str(getattr(args, "mode", "observe")).upper()  # type: ignore[assignment]
+        return run(
+            tag=getattr(args, "tag", None),
+            quiet=True,
+            tray=not bool(getattr(args, "no_tray", False)),
+            open_gui=False,
+            mode=mode_eng,
+        )
+    if args.command == "stop":
+        return cmd_stop()
     if args.command == "alerts":
         if args.limit < 0:
             parser.error("--limit must be non-negative")
@@ -842,6 +1175,10 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_response(args)
     if args.command == "audit":
         return cmd_audit(args)
+    if args.command == "chat":
+        return cmd_chat(args)
+    if args.command == "llm":
+        return cmd_llm(args)
     return 2
 
 

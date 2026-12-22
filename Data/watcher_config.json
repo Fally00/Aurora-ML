@@ -18,19 +18,35 @@
     ".exe", ".dll", ".sys", ".scr", ".com", ".msi", ".msp",
     ".bat", ".cmd", ".ps1", ".vbs", ".js", ".jar", ".lnk"
   ],
+  "excluded_extensions": [
+    ".tmp", ".temp", ".part", ".crdownload", ".download", ".partial",
+    ".bak", ".swp", ".swo", ".lck", ".lock", ".log", ".pyc", ".pyo",
+    ".db-wal", ".db-shm", ".db-journal", ".etl", ".evtx", ".opdownload"
+  ],
+  "excluded_filenames": [
+    "desktop.ini", "thumbs.db", ".ds_store", "iconcache.db", "ntuser.dat"
+  ],
   "excluded_directory_names": [
     "cache", "caches", "gpucache", "code cache", "shadercache",
     "node_modules", "build", "dist", ".git", ".svn", "steamapps",
     "steam", "epic games", "xboxgames", "gog galaxy", "origin games",
-    "ea games", ".venv", "site-packages", "__pycache__"
+    "ea games", ".venv", "site-packages", "__pycache__",
+    ".vscode", ".idea", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+    ".gradle", ".cargo", "onedrivetemp", "crashdumps", "$recycle.bin"
   ],
   "excluded_path_fragments": [
     "$AURORA_DATA_DIR",
     "$AURORA_REPO_DIR",
     "\\Aurora.exe",
+    "\\AuroraGUI.exe",
+    "\\AppData\\Local\\Aurora\\",
+    "\\AppData\\Local\\Programs\\Aurora\\",
     "\\Google\\Chrome\\User Data\\",
     "\\Microsoft\\Edge\\User Data\\",
     "\\Mozilla\\Firefox\\Profiles\\",
+    "\\AppData\\Local\\Google\\",
+    "\\AppData\\Local\\Microsoft\\Edge\\",
+    "\\AppData\\Local\\Microsoft\\OneDrive\\",
     "\\AppData\\Local\\Temp\\",
     "\\AppData\\Local\\Packages\\"
   ],

@@ -10,18 +10,23 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Callable, Optional, Sequence
 
+import psutil
 from rich.text import Text
 from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Grid, Vertical
+from textual.screen import Screen
 from textual.widgets import DataTable, Input, RichLog, Static
 
 from Core.alerts import Alert
 from Core.schema_v2 import SystemSnapshotV2
 from Data.collector_v2 import set_workload_tag
 from Data.storage import MetricsDB
+from aurora.assistant.policy import ActionProposal
+from aurora.assistant.service import AssistantService
 from aurora.incidents import Incident
+from config import AURORA_RSS_BUDGET_MB
 
 
 _BAR_FULL = "█"
@@ -53,10 +58,12 @@ def parse_command(line: str) -> Optional[ParsedCommand]:
     args = parts[1:]
     no_arg = {
         "status", "pause", "resume", "clear", "help", "quit",
-        "panic", "unpanic", "models", "health", "workloads",
+        "panic", "unpanic", "models", "health", "workloads", "chat",
     }
     if name in no_arg and not args:
         return ParsedCommand(name)
+    if name == "ask" and args:
+        return ParsedCommand(name, " ".join(args))
     if name == "tag" and len(args) == 1 and args[0].lower() in _VALID_TAGS:
         return ParsedCommand(name, args[0].lower())
     if name == "mode" and len(args) == 1 and args[0].lower() in _VALID_MODES:
@@ -74,7 +81,7 @@ def parse_command(line: str) -> Optional[ParsedCommand]:
         return ParsedCommand(name, args[0])
     if name in {
         "tag", "mode", "filter", "alerts", "incidents", "actions",
-        "normal", "dismiss", "inspect", "approve", "reject", "undo",
+        "normal", "dismiss", "inspect", "approve", "reject", "undo", "ask",
     }:
         raise ValueError(f"Invalid arguments for {name}. Type help.")
     raise ValueError(f"Unknown command '{parts[0]}'. Type help.")
@@ -346,6 +353,172 @@ def _join_lines(lines: Sequence[Text]) -> Text:
     return output
 
 
+class AssistantScreen(Screen[None]):
+    """Dedicated full-screen assistant console; loads GPU LLM on open and unloads on Esc."""
+
+    CSS = """
+    AssistantScreen { layout: vertical; }
+    #asst-header { height: 1; padding: 0 1; background: $primary-darken-2; }
+    #asst-context { height: 1; padding: 0 1; color: $text-muted; }
+    #chat-log { height: 1fr; border: round $primary; padding: 0 1; }
+    #proposal-bar { height: auto; min-height: 1; padding: 0 1; color: $warning; }
+    #chat-input { height: 3; }
+    """
+    BINDINGS = [
+        Binding("escape", "close_assistant", "Close & Unload", show=False),
+    ]
+
+    def __init__(self, service: AssistantService) -> None:
+        super().__init__()
+        self.service = service
+        self._active_proposal: Optional[ActionProposal] = None
+
+    def compose(self) -> ComposeResult:
+        yield Static("AURORA ASSISTANT — loading...", id="asst-header")
+        yield Static("", id="asst-context")
+        log = RichLog(id="chat-log", wrap=True, highlight=False, markup=False, max_lines=500)
+        log.border_title = "AURORA ASSISTANT [Esc: close & unload GPU worker]"
+        yield log
+        yield Static("", id="proposal-bar")
+        yield Input(
+            placeholder="Ask Aurora about incidents, alerts, processes, or type /approve /reject /undo /unload /exit",
+            id="chat-input",
+        )
+
+    def on_mount(self) -> None:
+        decision = self.service.open_session()
+        log = self.query_one("#chat-log", RichLog)
+        if decision.allowed:
+            log.write(Text(f"[System] Local GPU LLM ready on RTX VRAM ({decision.reason}).", style="bold green"))
+        else:
+            log.write(Text(f"[System] Grounded zero-weight mode active: {decision.reason}", style="yellow"))
+        self._refresh_bars()
+        self.set_interval(2.0, self._tick)
+        self.query_one("#chat-input", Input).focus()
+
+    def on_unmount(self) -> None:
+        self.service.close_session()
+
+    def _tick(self) -> None:
+        if self.service.worker.check_idle_timeout():
+            self.query_one("#chat-log", RichLog).write(
+                Text("[System] LLM worker auto-unloaded after idle timeout (0 MB VRAM).", style="dim")
+            )
+        self._refresh_bars()
+
+    def _refresh_bars(self) -> None:
+        wt = self.service.worker_telemetry()
+        rss_mb = psutil.Process(os.getpid()).memory_info().rss / (1024 ** 2)
+        wl = self.service._current_workload()
+        mode = self.service._response_engine().mode
+        if wt.running:
+            llm_part = f"GPU:{wt.model_name or 'active'} ({wt.host_rss_mb:.0f}MB worker RAM)"
+            hdr_style = "bold green"
+        else:
+            llm_part = f"GROUNDED ({wt.state}: {wt.reason})"
+            hdr_style = "bold cyan"
+        self.query_one("#asst-header", Static).update(
+            Text(f"AURORA ASSISTANT  MODE={mode}  WL={wl}  LLM={llm_part}  [Esc: Close & Unload]", style=hdr_style, no_wrap=True, overflow="ellipsis")
+        )
+        vram_txt = f"{wt.vram_free_mb:.0f} MB free VRAM" if wt.vram_free_mb is not None else "No NVIDIA GPU"
+        self.query_one("#asst-context", Static).update(
+            Text(
+                f"Aurora RSS: {rss_mb:.1f} / {AURORA_RSS_BUDGET_MB:.0f} MB  |  {vram_txt}  |  Worker PID: {wt.pid or 'none'}",
+                style="dim",
+                no_wrap=True,
+                overflow="ellipsis",
+            )
+        )
+        if self._active_proposal and self._active_proposal.policy_status == "pending" and self._active_proposal.action_id:
+            p = self._active_proposal
+            self.query_one("#proposal-bar", Static).update(
+                Text(
+                    f"PROPOSED [{p.action_id}]: {p.action_type} -> {p.target}  |  Type /approve {p.action_id} or /reject {p.action_id}",
+                    style="bold yellow",
+                )
+            )
+        else:
+            self.query_one("#proposal-bar", Static).update(Text("", style="dim"))
+
+    def action_close_assistant(self) -> None:
+        self.service.close_session()
+        self.app.pop_screen()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        text = event.value.strip()
+        event.input.value = ""
+        if not text:
+            return
+        log = self.query_one("#chat-log", RichLog)
+        if text.startswith("/"):
+            self._handle_slash(text)
+            self._refresh_bars()
+            return
+
+        log.write(Text.assemble(("You: ", "bold cyan"), (text, "")))
+        reply = self.service.ask(text)
+        badge = "Aurora [GPU]: " if reply.backend == "gpu" else "Aurora [grounded]: "
+        log.write(Text.assemble((badge, "bold green" if reply.backend == "gpu" else "bold magenta"), (reply.text, "")))
+        for prop in reply.proposals:
+            if prop.policy_status == "pending" and prop.action_id:
+                self._active_proposal = prop
+                log.write(
+                    Text(
+                        f"  -> Proposal queued [{prop.action_id}] ({prop.action_type}): {prop.reason} "
+                        f"| Approve with /approve {prop.action_id} or reject with /reject {prop.action_id}",
+                        style="bold yellow",
+                    )
+                )
+            else:
+                log.write(Text(f"  -> Proposal {prop.policy_status}: {prop.policy_reason}", style="red"))
+        self._refresh_bars()
+
+    def _handle_slash(self, cmd: str) -> None:
+        parts = cmd[1:].strip().split()
+        if not parts:
+            return
+        verb = parts[0].lower()
+        arg = parts[1] if len(parts) > 1 else None
+        log = self.query_one("#chat-log", RichLog)
+        if verb in {"exit", "quit", "close"}:
+            self.action_close_assistant()
+        elif verb == "clear":
+            log.clear()
+        elif verb == "unload":
+            unloaded = self.service.worker.unload(reason="operator_request")
+            log.write(Text("LLM worker unloaded (0 MB VRAM)." if unloaded else "LLM worker was not running.", style="dim"))
+        elif verb == "approve":
+            target_id = arg or (self._active_proposal.action_id if self._active_proposal else None)
+            if not target_id:
+                log.write(Text("No pending proposal ID specified.", style="red"))
+                return
+            try:
+                rec = self.service.approve(target_id, actor="assistant-ui")
+                log.write(Text(f"Approved & executed [{rec.action_id}] {rec.action_type} -> {rec.status} (undo: /undo {rec.action_id})", style="bold green"))
+                self._active_proposal = None
+            except (KeyError, ValueError, PermissionError) as exc:
+                log.write(Text(f"Approve failed: {exc}", style="red"))
+        elif verb == "reject":
+            target_id = arg or (self._active_proposal.action_id if self._active_proposal else None)
+            if not target_id:
+                log.write(Text("No pending proposal ID specified.", style="red"))
+                return
+            try:
+                rec = self.service.reject(target_id, actor="assistant-ui")
+                log.write(Text(f"Rejected proposal [{rec.action_id}].", style="yellow"))
+                self._active_proposal = None
+            except KeyError as exc:
+                log.write(Text(f"Reject failed: {exc}", style="red"))
+        elif verb == "undo" and arg:
+            try:
+                rec = self.service.undo(arg, actor="assistant-ui")
+                log.write(Text(f"Reverted [{rec.action_id}] {rec.action_type}.", style="bold cyan"))
+            except (KeyError, ValueError, OSError, RuntimeError) as exc:
+                log.write(Text(f"Undo failed: {exc}", style="red"))
+        else:
+            log.write(Text("Commands: /approve [id]  /reject [id]  /undo <id>  /unload  /clear  /exit", style="dim"))
+
+
 class AuroraApp(App[None]):
     """Interactive, live dashboard. Storage reads run on the Textual thread."""
 
@@ -365,6 +538,7 @@ class AuroraApp(App[None]):
     """
     BINDINGS = [
         Binding("q", "quit_app", "Quit", show=False),
+        Binding("a", "open_assistant", "Assistant", show=False),
         Binding("n", "mark_normal", "Normal", show=False),
         Binding("d", "dismiss_alert", "Dismiss", show=False),
         Binding("p", "toggle_pause", "Pause", show=False),
@@ -381,6 +555,7 @@ class AuroraApp(App[None]):
         machine_id: str = "laptop",
         monitor: object = None,
         defense_engine: Any = None,
+        assistant_service: Optional[AssistantService] = None,
         warning_provider: Optional[Callable[[], Sequence[str]]] = None,
         tag_setter: Callable[[str], bool] = set_workload_tag,
         collector_failed: Optional[threading.Event] = None,
@@ -390,6 +565,7 @@ class AuroraApp(App[None]):
         self.machine_id = machine_id
         self.monitor = monitor
         self.defense_engine = defense_engine
+        self.assistant_service = assistant_service
         self.warning_provider = warning_provider or (lambda: ())
         self.tag_setter = tag_setter
         self.collector_failed = collector_failed
@@ -431,7 +607,7 @@ class AuroraApp(App[None]):
         console.border_title = "CONSOLE [c: expand | : or / for commands]"
         yield console
         yield Input(
-            placeholder=": or / commands (help) | q Quit  p Pause  i Inspect  n Normal  d Dismiss  c Console  x Panic",
+            placeholder=": or / commands (help) | a Assistant  i Inspect  p Pause  n Normal  d Dismiss  c Console  x Panic  q Quit",
             id="command",
         )
 
@@ -440,6 +616,10 @@ class AuroraApp(App[None]):
         self._apply_responsive_layout(self.size.height)
         self.refresh_data()
         self.set_interval(1.0, self.refresh_data)
+
+    def on_unmount(self) -> None:
+        if self.assistant_service is not None:
+            self.assistant_service.close_session()
 
     def on_resize(self, event: events.Resize) -> None:
         self._apply_responsive_layout(event.size.height)
@@ -686,6 +866,15 @@ class AuroraApp(App[None]):
             self.paused = False
             self.refresh_data()
             self.write_console("Dashboard refresh resumed.")
+        elif name == "chat":
+            self.action_open_assistant()
+        elif name == "ask" and argument:
+            svc = self._get_assistant_service()
+            reply = svc.ask(argument)
+            self.write_console(f"Aurora [{reply.backend}]: {reply.text}")
+            for prop in reply.proposals:
+                if prop.policy_status == "pending" and prop.action_id:
+                    self.write_console(f"Proposal [{prop.action_id}] {prop.action_type}: {prop.reason} (approve {prop.action_id})", style="yellow")
         elif name == "clear":
             self.query_one("#console", RichLog).clear()
         elif name in {"normal", "dismiss"}:
@@ -801,10 +990,23 @@ class AuroraApp(App[None]):
 
     def _write_help(self) -> None:
         console = self.query_one("#console", RichLog)
-        console.write(Text.assemble(("Defense:   ", "bold cyan"), ("mode <observe|assist|auto>  panic  unpanic  models  health  workloads", "")))
+        console.write(Text.assemble(("Defense:   ", "bold cyan"), ("mode <observe|assist|auto>  panic  unpanic  models  health  workloads  chat  ask <q>", "")))
         console.write(Text.assemble(("Incidents: ", "bold yellow"), ("incidents [n]  inspect [id]  actions [n]  approve <id>  reject <id>  undo <id>", "")))
         console.write(Text.assemble(("Alerts/UI: ", "bold green"), ("status  alerts [n]  tag <idle|browsing|compile|gaming|stress>  filter <info|warn|crit|all>  normal/dismiss [id]", "")))
-        console.write(Text.assemble(("Controls:  ", "bold magenta"), ("pause  resume  clear  quit  |  Keys: c expand console, i inspect, p pause, n normal, d dismiss, x panic, q quit", "")))
+        console.write(Text.assemble(("Controls:  ", "bold magenta"), ("pause  resume  clear  quit  |  Keys: a assistant, c expand console, i inspect, p pause, n normal, d dismiss, x panic, q quit", "")))
+
+    def _get_assistant_service(self) -> AssistantService:
+        if self.assistant_service is None:
+            self.assistant_service = AssistantService(
+                self.storage,
+                defense_engine=self.defense_engine,
+                machine_id=self.machine_id,
+            )
+        return self.assistant_service
+
+    def action_open_assistant(self) -> None:
+        if self.focused is not self.query_one("#command", Input):
+            self.push_screen(AssistantScreen(self._get_assistant_service()))
 
     def write_console(self, message: str, *, style: str = "") -> None:
         self.query_one("#console", RichLog).write(Text(message, style=style))

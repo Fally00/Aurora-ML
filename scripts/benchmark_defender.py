@@ -160,7 +160,7 @@ def run_benchmark(
         "sqlite_bytes": int(db_bytes),
         "shutdown_seconds": round(shutdown_seconds, 3),
         "cpu_budget_pass": mean_cpu < 1.0,
-        "rss_budget_pass": peak_rss < 150.0,
+        "rss_budget_pass": peak_rss < 200.0,
     }
     if output_path is not None:
         output_path.parent.mkdir(parents=True, exist_ok=True)
