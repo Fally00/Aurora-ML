@@ -186,7 +186,7 @@ def run_train(dataset_dir: Path, output_dir: Path, cfg: QLoRAConfig) -> dict[str
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    use_bf16 = bool(torch.cuda.is_bf16_supported())
+    use_bf16 = bool(torch.cuda.get_device_capability(0)[0] >= 8)
     compute_dtype = torch.bfloat16 if use_bf16 else torch.float16
     bnb_config = transformers.BitsAndBytesConfig(
         load_in_4bit=True,
@@ -303,7 +303,7 @@ def run_evaluate(
     test_file = dataset_dir / "test.jsonl"
     records = _load_jsonl(test_file)[:max_samples]
     tokenizer = transformers.AutoTokenizer.from_pretrained(str(adapter_dir), use_fast=True)
-    use_bf16 = bool(torch.cuda.is_available() and torch.cuda.is_bf16_supported())
+    use_bf16 = bool(torch.cuda.is_available() and torch.cuda.get_device_capability(0)[0] >= 8)
     dtype = torch.bfloat16 if use_bf16 else torch.float16
     bnb_config = transformers.BitsAndBytesConfig(
         load_in_4bit=True,
