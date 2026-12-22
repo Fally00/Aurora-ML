@@ -219,11 +219,17 @@ class WorkloadProfileStore:
         decay_alpha: float = 0.02,
         maturity_samples: int = 30,
         min_learn_confidence: float = 0.55,
+        snapshot_interval_samples: int = 120,
+        drift_check_interval: int = 10,
+        max_long_term_drift_z: float = 2.5,
     ) -> None:
         self._path = Path(path) if path is not None else None
         self._decay_alpha = decay_alpha
         self._maturity_samples = maturity_samples
         self._min_learn_confidence = min_learn_confidence
+        self._snapshot_interval_samples = max(10, snapshot_interval_samples)
+        self._drift_check_interval = max(1, drift_check_interval)
+        self._max_long_term_drift_z = max_long_term_drift_z
         self._lock = threading.Lock()
         self._profiles: dict[str, WorkloadProfile] = {
             label: WorkloadProfile(label=label)
@@ -235,6 +241,7 @@ class WorkloadProfileStore:
         # Bounded persistent history (up to 3 trusted snapshots per workload) for durable rollback.
         self._trusted_snapshots: dict[str, list[dict[str, Any]]] = {}
         self._max_snapshots_per_workload = 3
+        self._frozen_workloads: dict[str, dict[str, Any]] = {}
         if self._path is not None and self._path.exists():
             self.load()
 
@@ -247,6 +254,24 @@ class WorkloadProfileStore:
     def probationary_rejections(self) -> int:
         """Number of extreme-drift observations held back by the probationary guard."""
         return self._probationary_rejections
+
+    def is_frozen(self, workload: str) -> bool:
+        """Return True if long-term drift has frozen baseline updates for ``workload``."""
+        with self._lock:
+            return workload in self._frozen_workloads
+
+    def frozen_report(self, workload: str) -> Optional[dict[str, Any]]:
+        with self._lock:
+            info = self._frozen_workloads.get(workload)
+            return dict(info) if info is not None else None
+
+    def unfreeze_workload(self, workload: str, *, accept_current_as_trusted: bool = False) -> bool:
+        """Operator review action: unfreeze a drifted workload (optionally accepting current state)."""
+        with self._lock:
+            was_frozen = self._frozen_workloads.pop(workload, None) is not None
+            if accept_current_as_trusted and workload in self._profiles:
+                self._trusted_snapshots[workload] = [self._profiles[workload].to_dict()]
+            return was_frozen
 
     def snapshot_trusted(self, workload: Optional[str] = None) -> list[str]:
         """Preserve a deep copy of current mature profile(s) for durable baseline rollback."""
@@ -264,7 +289,7 @@ class WorkloadProfileStore:
         return saved
 
     def rollback_to_snapshot(self, workload: str, *, index: int = -1) -> bool:
-        """Restore a workload profile to a preserved trusted snapshot (default: latest)."""
+        """Restore a workload profile to a preserved trusted snapshot and clear any drift freeze."""
         with self._lock:
             hist = self._trusted_snapshots.get(workload)
             if not hist:
@@ -274,35 +299,40 @@ class WorkloadProfileStore:
             except IndexError:
                 return False
             self._profiles[workload] = WorkloadProfile.from_dict(snap)
+            self._frozen_workloads.pop(workload, None)
             return True
 
-    def detect_long_term_drift(self, workload: str, *, max_drift_z: float = 2.5) -> dict[str, Any]:
+    def _detect_long_term_drift_unlocked(self, workload: str, *, max_drift_z: float) -> dict[str, Any]:
+        prof = self._profiles.get(workload)
+        hist = self._trusted_snapshots.get(workload)
+        if prof is None or not hist:
+            return {"workload": workload, "drifted": False, "drifted_metrics": []}
+        anchor = WorkloadProfile.from_dict(hist[0])
+        drifted_metrics: list[str] = []
+        for name, floor in _METRIC_FLOORS.items():
+            cur_b = prof.metrics.get(name)
+            anc_b = anchor.metrics.get(name)
+            if cur_b is None or anc_b is None or anc_b.sample_count < 10:
+                continue
+            cur_center, _ = cur_b.center_and_scale(floor)
+            anc_center, anc_scale = anc_b.center_and_scale(floor)
+            shift_z = abs(cur_center - anc_center) / max(anc_scale, floor)
+            if shift_z >= max_drift_z:
+                drifted_metrics.append(
+                    f"{name} drifted {anc_center:.1f}->{cur_center:.1f} ({shift_z:.1f}σ)"
+                )
+        return {
+            "workload": workload,
+            "drifted": bool(drifted_metrics),
+            "drifted_metrics": drifted_metrics,
+            "retained_snapshots": len(hist),
+        }
+
+    def detect_long_term_drift(self, workload: str, *, max_drift_z: Optional[float] = None) -> dict[str, Any]:
         """Compare current profile centers against earliest retained trusted snapshot to catch slow creep."""
+        threshold = self._max_long_term_drift_z if max_drift_z is None else max_drift_z
         with self._lock:
-            prof = self._profiles.get(workload)
-            hist = self._trusted_snapshots.get(workload)
-            if prof is None or not hist:
-                return {"workload": workload, "drifted": False, "drifted_metrics": []}
-            anchor = WorkloadProfile.from_dict(hist[0])
-            drifted_metrics: list[str] = []
-            for name, floor in _METRIC_FLOORS.items():
-                cur_b = prof.metrics.get(name)
-                anc_b = anchor.metrics.get(name)
-                if cur_b is None or anc_b is None or anc_b.sample_count < 10:
-                    continue
-                cur_center, _ = cur_b.center_and_scale(floor)
-                anc_center, anc_scale = anc_b.center_and_scale(floor)
-                shift_z = abs(cur_center - anc_center) / max(anc_scale, floor)
-                if shift_z >= max_drift_z:
-                    drifted_metrics.append(
-                        f"{name} drifted {anc_center:.1f}->{cur_center:.1f} ({shift_z:.1f}σ)"
-                    )
-            return {
-                "workload": workload,
-                "drifted": bool(drifted_metrics),
-                "drifted_metrics": drifted_metrics,
-                "retained_snapshots": len(hist),
-            }
+            return self._detect_long_term_drift_unlocked(workload, max_drift_z=threshold)
 
     def get_profile(self, workload: str) -> WorkloadProfile:
         with self._lock:
@@ -319,6 +349,8 @@ class WorkloadProfileStore:
                     "samples": prof.sample_count,
                     "mature": prof.is_mature(self._maturity_samples),
                     "known_processes": len(prof.known_processes),
+                    "frozen": label in self._frozen_workloads,
+                    "trusted_snapshots": len(self._trusted_snapshots.get(label, [])),
                     "updated_at": prof.updated_at,
                 }
                 for label, prof in self._profiles.items()
@@ -345,6 +377,10 @@ class WorkloadProfileStore:
             return False
 
         with self._lock:
+            if workload in self._frozen_workloads:
+                self._blocked_updates += 1
+                return False
+
             profile = self._profiles.get(workload)
             if profile is None:
                 profile = WorkloadProfile(label=workload)
@@ -371,6 +407,34 @@ class WorkloadProfileStore:
                     self._trusted_snapshots[workload] = [profile.to_dict()]
 
             profile.update(clamped, process_names, alpha=self._decay_alpha)
+
+            # Production drift monitoring & deliberate trusted-snapshot cadence:
+            # freeze baseline updates on cumulative slow creep; otherwise periodically snapshot.
+            if profile.is_mature(self._maturity_samples) and (
+                profile.sample_count % self._drift_check_interval == 0
+            ):
+                drift = self._detect_long_term_drift_unlocked(
+                    workload,
+                    max_drift_z=self._max_long_term_drift_z,
+                )
+                if drift["drifted"]:
+                    self._frozen_workloads[workload] = {
+                        "frozen_at": _utc_now(),
+                        "drifted_metrics": list(drift["drifted_metrics"]),
+                        "sample_count": profile.sample_count,
+                    }
+                    LOGGER.warning(
+                        "Long-term baseline drift detected for '%s' (%s); freezing updates until operator review.",
+                        workload,
+                        "; ".join(drift["drifted_metrics"]),
+                    )
+                elif (
+                    profile.sample_count % self._snapshot_interval_samples == 0
+                ):
+                    hist = self._trusted_snapshots.setdefault(workload, [])
+                    hist.append(profile.to_dict())
+                    if len(hist) > self._max_snapshots_per_workload:
+                        self._trusted_snapshots[workload] = hist[-self._max_snapshots_per_workload :]
         return True
 
     def evaluate(
@@ -455,6 +519,7 @@ class WorkloadProfileStore:
                     for k, v in self._trusted_snapshots.items()
                     if v
                 },
+                "frozen_workloads": {k: dict(v) for k, v in self._frozen_workloads.items()},
             }
         self._path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self._path.with_suffix(self._path.suffix + ".tmp")
@@ -471,6 +536,7 @@ class WorkloadProfileStore:
                 return False
             profiles_raw = raw.get("profiles", {})
             snaps_raw = raw.get("trusted_snapshots", {})
+            frozen_raw = raw.get("frozen_workloads", {})
             with self._lock:
                 for label, pdata in profiles_raw.items():
                     if label in WORKLOAD_LABELS and isinstance(pdata, Mapping):
@@ -486,6 +552,14 @@ class WorkloadProfileStore:
                         ]
                         if validated:
                             self._trusted_snapshots[label] = validated
+                if isinstance(frozen_raw, Mapping):
+                    for label, fdata in frozen_raw.items():
+                        if label in WORKLOAD_LABELS and isinstance(fdata, Mapping):
+                            self._frozen_workloads[label] = {
+                                "frozen_at": str(fdata.get("frozen_at", _utc_now())),
+                                "drifted_metrics": [str(m) for m in fdata.get("drifted_metrics", [])],
+                                "sample_count": int(fdata.get("sample_count", 0)),
+                            }
                 self._blocked_updates = int(raw.get("blocked_updates", 0))
                 self._probationary_rejections = int(raw.get("probationary_rejections", 0))
             return True

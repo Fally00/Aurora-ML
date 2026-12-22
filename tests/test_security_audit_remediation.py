@@ -524,16 +524,21 @@ class TestRoundTwoFindingsAThroughG:
         with pytest.raises(ValueError, match="Unsafe quarantine action_id"):
             vault.restore("../act_safe_01")
 
-        # 2. Tampered vault_path pointing outside the vault -> rejected!
+        # 2. Tampered vault_path pointing outside the vault (even if re-signed with HMAC!) -> rejected!
+        from aurora.response.actions import _metadata_hmac
+
+        key = vault._get_or_create_key()
         outside = tmp_path / "outside.bin"
         outside.write_bytes(b"BENIGN_BYTES")
         bad_vp = dict(orig_meta, vault_path=str(outside))
+        bad_vp["meta_hmac"] = _metadata_hmac(key, bad_vp)
         meta_path.write_text(_json.dumps(bad_vp), encoding="utf-8")
         with pytest.raises(PermissionError, match="outside quarantine vault"):
             vault.restore("act_safe_01")
 
-        # 3. Tampered original_path pointing into C:\Windows\System32 -> rejected!
+        # 3. Tampered original_path pointing into C:\Windows\System32 (even if re-signed) -> rejected!
         bad_orig = dict(orig_meta, original_path=r"C:\Windows\System32\hijack.exe")
+        bad_orig["meta_hmac"] = _metadata_hmac(key, bad_orig)
         meta_path.write_text(_json.dumps(bad_orig), encoding="utf-8")
         with pytest.raises(PermissionError, match="protected path"):
             vault.restore("act_safe_01")
@@ -668,3 +673,175 @@ class TestRoundTwoFindingsAThroughG:
         dec_assist = pol.evaluate(inc, mode="ASSIST", manual_proposal=True, explicit_approval=False)
         assert dec_assist.outcome == "require_approval"
         assert "manual_proposal_requires_human_approval" in dec_assist.checks_passed
+
+
+class TestRoundThreeFindings1Through4:
+    def test_finding_1_restore_blocks_unauthenticated_redirect_and_target_mismatch(self, tmp_path: Path) -> None:
+        import json as _json
+        from aurora.response.actions import _metadata_hmac
+
+        src = tmp_path / "Temp" / "orig_dropper.exe"
+        src.parent.mkdir(exist_ok=True)
+        src.write_bytes(b"SAMPLE_PAYLOAD")
+        redirect_dest = tmp_path / "OtherUnprotectedDir" / "redirected.exe"
+        redirect_dest.parent.mkdir(exist_ok=True)
+
+        vault = QuarantineVault(tmp_path / "vault")
+        vault.quarantine(src, action_id="act_redir_01", evidence={})
+        meta_path = tmp_path / "vault" / "act_redir_01" / "metadata.json"
+        orig_meta = _json.loads(meta_path.read_text(encoding="utf-8"))
+
+        # A. Editing original_path to another UNPROTECTED path without HMAC -> rejected!
+        edited = dict(orig_meta, original_path=str(redirect_dest))
+        meta_path.write_text(_json.dumps(edited), encoding="utf-8")
+        with pytest.raises(PermissionError, match="HMAC authentication failed"):
+            vault.restore("act_redir_01")
+        assert not redirect_dest.exists()
+
+        # B. Even if attacker re-signs metadata with vault key, ActionRecord expected_original_path catches redirect!
+        key = vault._get_or_create_key()
+        edited["meta_hmac"] = _metadata_hmac(key, edited)
+        meta_path.write_text(_json.dumps(edited), encoding="utf-8")
+        with pytest.raises(PermissionError, match="authoritative ActionRecord target"):
+            vault.restore("act_redir_01", expected_original_path=src)
+        assert not redirect_dest.exists()
+
+        # C. Restore valid metadata with matching ActionRecord target -> succeeds!
+        meta_path.write_text(_json.dumps(orig_meta), encoding="utf-8")
+        restored = vault.restore("act_redir_01", expected_original_path=src)
+        assert Path(restored).exists()
+
+    def test_finding_2_emergency_disable_and_reset_are_mutually_serialized(self, tmp_path: Path) -> None:
+        db, _mgr, resp = _make_response_engine(tmp_path)
+        try:
+            # Queue pending actions so emergency_disable spends measurable time inside _exec_lock
+            for i in range(15):
+                resp._save_action(
+                    ActionRecord(
+                        incident_id=f"inc-race-{i}",
+                        action_type="quarantine_file",
+                        target={"path": str(tmp_path / f"r_{i}.exe")},
+                        justification="race test",
+                        mode="ASSIST",
+                        status="pending",
+                    )
+                )
+
+            order: list[str] = []
+            entered_panic = threading.Event()
+            orig_save = resp._save_action
+
+            def slow_save(rec: ActionRecord) -> None:
+                if rec.status == "cancelled" and not entered_panic.is_set():
+                    entered_panic.set()
+                    time.sleep(0.08)
+                orig_save(rec)
+
+            resp._save_action = slow_save  # type: ignore[method-assign]
+
+            def do_panic() -> None:
+                resp.emergency_disable(actor="operator")
+                order.append("panic_done")
+
+            def do_reset() -> None:
+                assert entered_panic.wait(timeout=2.0)
+                resp.reset_emergency_disable(actor="operator")
+                order.append("reset_done")
+
+            t1 = threading.Thread(target=do_panic)
+            t2 = threading.Thread(target=do_reset)
+            t1.start()
+            t2.start()
+            t1.join(timeout=4.0)
+            t2.join(timeout=4.0)
+
+            # Reset MUST wait until emergency_disable completes (serialized by _exec_lock)
+            assert order == ["panic_done", "reset_done"]
+            assert resp._list_actions_by_status("pending") == []
+            assert resp.emergency_disabled is False
+            assert resp.mode == "OBSERVE"
+        finally:
+            db.close_all()
+
+    def test_finding_3_spilled_alerts_are_not_starved_under_sustained_ram_alerts(self, tmp_path: Path) -> None:
+        db = MetricsDB(str(tmp_path / "spill_fair.db"))
+        engine = DefenseEngine(
+            db,
+            models_dir=str(tmp_path / "models"),
+            profiles_path=str(tmp_path / "profiles.json"),
+            queue_maxsize=16,  # RAM alert queue maxsize = 64
+        )
+        try:
+            # Fill all 64 RAM slots + spill 4 alerts into SQLite
+            for i in range(68):
+                engine.submit_alert(Alert(module="module_b", severity="warning", title=f"Alert-{i}"))
+            assert engine.spilled_security_events == 4
+
+            # Even while RAM queue stays full, 1:1 fair alternation MUST drain spilled alerts (64..67)!
+            drained_titles: list[str] = []
+            for k in range(10):
+                item = engine._dequeue_next(timeout=0.05)
+                assert item is not None and item[0] == "alert"
+                drained_titles.append(item[1].title)
+                # Keep RAM queue continuously populated to simulate sustained alert flood!
+                engine.submit_alert(Alert(module="module_b", severity="warning", title=f"Fresh-{k}"))
+
+            assert "Alert-64" in drained_titles, f"Spilled alert starved under sustained RAM traffic: {drained_titles}"
+            assert "Alert-65" in drained_titles
+        finally:
+            db.close_all()
+
+    def test_finding_4_production_drift_freezes_baseline_and_persists_across_restarts(self, tmp_path: Path) -> None:
+        prof_file = tmp_path / "profiles.json"
+        db = MetricsDB(str(tmp_path / "drift_prod.db"))
+        try:
+            from aurora.telemetry.network_tracker import NetworkTracker
+            from aurora.telemetry.process_tracker import ProcessTracker
+
+            engine = DefenseEngine(
+                db,
+                models_dir=str(tmp_path / "models"),
+                profiles_path=prof_file,
+                process_tracker=ProcessTracker(process_enumerator=lambda: []),
+                network_tracker=NetworkTracker(connection_enumerator=lambda: []),
+            )
+            # Tighten drift threshold for fast deterministic test while exercising real DefenseEngine path
+            engine.profiles._drift_check_interval = 5
+            engine.profiles._max_long_term_drift_z = 1.5
+            engine.profiles._snapshot_interval_samples = 40
+
+            # 1. Establish mature idle baseline (~4% CPU) via real updates
+            for _ in range(35):
+                engine.profiles.update("idle", {"cpu_pct": 4.0, "ram_pct": 40.0, "disk_pct": 50.0, "bandwidth_kbps": 10.0}, confidence=0.95, trusted=True)
+
+            # 2. Feed gradual creeping RAM ticks while staying in genuine 'idle' workload
+            #    (low CPU/GPU/net so WorkloadEngine classifies 'idle' cleanly while RAM creeps up)
+            for step in range(45):
+                snap = SystemSnapshotV2(
+                    cpu_pct=4.0,
+                    ram_pct=min(51.0, 46.0 + step * 0.2),
+                    disk_pct=50.0,
+                    bandwidth_kbps=10.0,
+                    gpu_util_pct=1.0,
+                    workload_tag="idle",
+                )
+                engine.process_snapshot(snap)
+                if engine.profiles.is_frozen("idle"):
+                    break
+
+            assert engine.profiles.is_frozen("idle") is True
+            # Frozen baseline must reject further updates!
+            assert engine.profiles.update("idle", {"ram_pct": 52.0}, confidence=0.95, trusted=True) is False
+
+            # 3. Restart simulation: reload from persisted profiles.json -> STILL frozen!
+            reloaded = WorkloadProfileStore(prof_file)
+            assert reloaded.is_frozen("idle") is True
+            assert reloaded.summary()["idle"]["frozen"] is True
+            assert reloaded.update("idle", {"ram_pct": 52.0}, confidence=0.95, trusted=True) is False
+
+            # 4. Operator rollback clears freeze and restores ~40% RAM trusted anchor
+            assert reloaded.rollback_to_snapshot("idle", index=0) is True
+            assert reloaded.is_frozen("idle") is False
+            assert reloaded.get_profile("idle").metrics["ram_pct"].ewma_mean < 42.0
+        finally:
+            db.close_all()

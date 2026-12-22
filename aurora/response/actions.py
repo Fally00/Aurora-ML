@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import getpass
 import hashlib
+import hmac
 import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import time
@@ -74,13 +77,58 @@ class ActionRecord:
         }
 
 
-def _restrict_path_mode(path: Path, mode: int) -> None:
-    """Apply owner-only POSIX permissions (Windows relies on user-private profile ACLs)."""
+def _restrict_path_mode(path: Path, mode: int, *, is_dir: bool = False) -> bool:
+    """Apply restrictive owner-only ACLs on Windows (icacls) and POSIX (chmod)."""
     if os.name != "nt":
         try:
             os.chmod(path, mode)
-        except OSError:
-            pass
+            return True
+        except OSError as exc:
+            LOGGER.debug("POSIX chmod failed on %s: %s", path, exc)
+            return False
+
+    # Windows: strip inherited broad permissions and grant full control only to current user + SYSTEM.
+    user = os.environ.get("USERNAME", "").strip() or getpass.getuser()
+    if not user:
+        return False
+    perm = "(OI)(CI)F" if is_dir else "F"
+    try:
+        proc = subprocess.run(
+            [
+                "icacls",
+                str(path),
+                "/inheritance:r",
+                "/grant:r",
+                f"{user}:{perm}",
+                "/grant:r",
+                f"SYSTEM:{perm}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode != 0:
+            LOGGER.debug("icacls ACL restriction returned %d on %s: %s", proc.returncode, path, proc.stderr.strip())
+            return False
+        return True
+    except (OSError, subprocess.SubprocessError) as exc:
+        LOGGER.debug("icacls ACL restriction failed on %s: %s", path, exc)
+        return False
+
+
+def _metadata_hmac(key: bytes, meta: dict[str, Any]) -> str:
+    """Compute canonical HMAC-SHA256 over immutable quarantine restoration fields."""
+    signed_fields = {
+        "action_id": str(meta.get("action_id", "")),
+        "original_path": str(meta.get("original_path", "")),
+        "vault_path": str(meta.get("vault_path", "")),
+        "sha256": str(meta.get("sha256", "")),
+        "file_size": int(meta.get("file_size", 0)),
+        "quarantined_at": str(meta.get("quarantined_at", "")),
+    }
+    canonical = json.dumps(signed_fields, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hmac.new(key, canonical, hashlib.sha256).hexdigest()
 
 
 def _is_within_dir(target: Path, parent: Path) -> bool:
@@ -93,11 +141,34 @@ def _is_within_dir(target: Path, parent: Path) -> bool:
 
 
 class QuarantineVault:
-    """Controlled, hash-verified, symlink-safe, reversible file quarantine vault."""
+    """Controlled, hash-verified, HMAC-authenticated, symlink-safe quarantine vault."""
 
-    def __init__(self, vault_dir: str | Path, *, policy: Optional[SafetyPolicy] = None) -> None:
+    def __init__(
+        self,
+        vault_dir: str | Path,
+        *,
+        policy: Optional[SafetyPolicy] = None,
+        hmac_key: Optional[bytes] = None,
+    ) -> None:
         self.vault_dir = Path(vault_dir)
         self._policy = policy or SafetyPolicy()
+        self._explicit_key = hmac_key
+
+    def _get_or_create_key(self) -> bytes:
+        if self._explicit_key is not None:
+            return self._explicit_key
+        self.vault_dir.mkdir(parents=True, exist_ok=True)
+        _restrict_path_mode(self.vault_dir, 0o700, is_dir=True)
+        key_path = self.vault_dir / ".vault_key"
+        if key_path.exists():
+            is_link, why = is_reparse_or_symlink(key_path)
+            if is_link:
+                raise PermissionError(f"Refusing symlinked vault key: {why}")
+            return bytes.fromhex(key_path.read_text(encoding="utf-8").strip())
+        key = secrets.token_bytes(32)
+        key_path.write_text(key.hex(), encoding="utf-8")
+        _restrict_path_mode(key_path, 0o600, is_dir=False)
+        return key
 
     def quarantine(
         self,
@@ -156,14 +227,15 @@ class QuarantineVault:
             raise RuntimeError(f"Target file changed between validation and quarantine: {raw}")
 
         self.vault_dir.mkdir(parents=True, exist_ok=True)
-        _restrict_path_mode(self.vault_dir, 0o700)
+        _restrict_path_mode(self.vault_dir, 0o700, is_dir=True)
+        vault_key = self._get_or_create_key()
         item_dir = self.vault_dir / action_id
         item_dir.mkdir(parents=True, exist_ok=False)
-        _restrict_path_mode(item_dir, 0o700)
+        _restrict_path_mode(item_dir, 0o700, is_dir=True)
         # Store with neutral .quarantined suffix so it cannot be executed accidentally.
         vault_payload = item_dir / "payload.quarantined"
         shutil.move(str(src), str(vault_payload))
-        _restrict_path_mode(vault_payload, 0o600)
+        _restrict_path_mode(vault_payload, 0o600, is_dir=False)
 
         # 3. Finding F: verify post-move payload hash matches pre-move hash!
         post_move_sha = _sha256_file(vault_payload)
@@ -180,9 +252,10 @@ class QuarantineVault:
                 "modified_during_move": True,
                 "evidence": evidence,
             }
+            meta_err["meta_hmac"] = _metadata_hmac(vault_key, meta_err)
             meta_file = item_dir / "metadata.json"
             meta_file.write_text(json.dumps(meta_err, indent=2), encoding="utf-8")
-            _restrict_path_mode(meta_file, 0o600)
+            _restrict_path_mode(meta_file, 0o600, is_dir=False)
             raise RuntimeError(f"Target file modified in-place during quarantine move: {raw}")
 
         meta = {
@@ -194,13 +267,20 @@ class QuarantineVault:
             "quarantined_at": _utc_now(),
             "evidence": evidence,
         }
+        meta["meta_hmac"] = _metadata_hmac(vault_key, meta)
         meta_file = item_dir / "metadata.json"
         meta_file.write_text(json.dumps(meta, indent=2), encoding="utf-8")
-        _restrict_path_mode(meta_file, 0o600)
+        _restrict_path_mode(meta_file, 0o600, is_dir=False)
         return meta
 
-    def restore(self, action_id: str, *, policy: Optional[SafetyPolicy] = None) -> str:
-        """Restore a quarantined payload after treating metadata.json as untrusted input."""
+    def restore(
+        self,
+        action_id: str,
+        *,
+        expected_original_path: Optional[str | Path] = None,
+        policy: Optional[SafetyPolicy] = None,
+    ) -> str:
+        """Restore a quarantined payload after HMAC, authoritative-target, and policy checks."""
         if not _RULE_SAFE_RE.fullmatch(action_id):
             raise ValueError(f"Unsafe quarantine action_id: {action_id!r}")
         pol = policy or self._policy
@@ -223,6 +303,15 @@ class QuarantineVault:
         if str(meta.get("action_id", "")) != action_id:
             raise PermissionError(f"Quarantine metadata action_id mismatch for {action_id}")
 
+        # 0. Authenticate quarantine metadata with vault HMAC key!
+        recorded_hmac = str(meta.get("meta_hmac", "")).strip()
+        if not recorded_hmac:
+            raise PermissionError(f"Quarantine metadata missing HMAC signature for {action_id}")
+        vault_key = self._get_or_create_key()
+        expected_hmac = _metadata_hmac(vault_key, meta)
+        if not hmac.compare_digest(recorded_hmac, expected_hmac):
+            raise PermissionError(f"Quarantine metadata HMAC authentication failed for {action_id}")
+
         # 1. Independently validate vault_path containment inside this item's vault directory!
         expected_payload = (item_dir / "payload.quarantined").resolve()
         recorded_vault_raw = str(meta.get("vault_path", "")).strip()
@@ -237,10 +326,18 @@ class QuarantineVault:
         if not expected_payload.exists() or not expected_payload.is_file():
             raise FileNotFoundError(f"Quarantined payload missing at {expected_payload}")
 
-        # 2. Independently validate original_path against current SafetyPolicy & symlink rules!
+        # 2. Independently validate original_path against authoritative ActionRecord target & SafetyPolicy!
         original_raw = str(meta.get("original_path", "")).strip()
         if not original_raw:
             raise ValueError(f"Missing original_path in quarantine metadata for {action_id}")
+        if expected_original_path is not None:
+            norm_meta = SafetyPolicy._norm(original_raw)
+            norm_auth = SafetyPolicy._norm(str(expected_original_path))
+            if norm_meta != norm_auth:
+                raise PermissionError(
+                    f"Quarantine metadata original_path ({original_raw!r}) does not match "
+                    f"authoritative ActionRecord target ({str(expected_original_path)!r})"
+                )
         original = Path(original_raw)
         is_orig_link, orig_link_why = is_reparse_or_symlink(original)
         if is_orig_link:
@@ -444,7 +541,11 @@ class ActionExecutor:
             return record
 
         if action == "quarantine_file":
-            self.vault.restore(record.action_id, policy=self._policy)
+            self.vault.restore(
+                record.action_id,
+                expected_original_path=record.target.get("path"),
+                policy=self._policy,
+            )
             record.status = "reverted"
             record.reverted_at = _utc_now()
             return record

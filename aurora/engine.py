@@ -156,8 +156,10 @@ class DefenseEngine:
         self._snapshot_queue: queue.Queue[SystemSnapshotV2] = queue.Queue(maxsize=max(16, queue_maxsize))
         self._max_alert_burst = 8
         self._consecutive_alerts = 0
+        self._prefer_spilled_alert = False
         self._spillover_lock = threading.Lock()
         self._spilled_security_events = 0
+        self._corrupt_spillover_events = 0
         self._queue_cond = threading.Condition()
         self._lifecycle_lock = threading.Lock()
         self._stop = threading.Event()
@@ -214,30 +216,50 @@ class DefenseEngine:
             return False
 
     def _pop_spilled_alert(self) -> Optional[Alert]:
-        """Pop the oldest durably spilled security alert from SQLite, if any."""
-        try:
-            with self._spillover_lock:
-                conn = self.storage.connection()
+        """Decode and validate the oldest durably spilled alert BEFORE deleting its SQLite row."""
+        with self._spillover_lock:
+            conn = self.storage.connection()
+            try:
                 row = conn.execute(
                     "SELECT seq, alert_json FROM defense_alert_spillover ORDER BY seq ASC LIMIT 1"
                 ).fetchone()
-                if row is None:
-                    return None
-                conn.execute("DELETE FROM defense_alert_spillover WHERE seq = ?", (row["seq"],))
+            except Exception as exc:
+                LOGGER.warning("Could not query spilled security alert: %s", exc)
+                return None
+            if row is None:
+                return None
+
+            seq = int(row["seq"])
+            try:
+                raw = json.loads(row["alert_json"])
+                if not isinstance(raw, dict):
+                    raise ValueError("Spilled alert payload is not a JSON object")
+                alert = Alert(
+                    id=str(raw.get("id", "")),
+                    timestamp=str(raw.get("timestamp", "")),
+                    module=str(raw.get("module", "module_b")),
+                    severity=raw.get("severity", "warning"),
+                    title=str(raw.get("title", "")),
+                    signals=dict(raw.get("signals") or {}),
+                    grouped_count=int(raw.get("grouped_count", 1)),
+                )
+            except (ValueError, TypeError, KeyError) as exc:
+                # Corrupt row cannot ever be decoded — log loudly and keep it from blocking valid rows.
+                self._corrupt_spillover_events += 1
+                LOGGER.error("Quarantining corrupt spillover alert seq=%d: %s", seq, exc)
+                conn.execute("DELETE FROM defense_alert_spillover WHERE seq = ?", (seq,))
                 conn.commit()
-            raw = json.loads(row["alert_json"])
-            return Alert(
-                id=str(raw.get("id", "")),
-                timestamp=str(raw.get("timestamp", "")),
-                module=str(raw.get("module", "module_b")),
-                severity=raw.get("severity", "warning"),
-                title=str(raw.get("title", "")),
-                signals=dict(raw.get("signals") or {}),
-                grouped_count=int(raw.get("grouped_count", 1)),
-            )
-        except Exception as exc:
-            LOGGER.warning("Could not drain spilled security alert: %s", exc)
-            return None
+                self._health.record_degraded(
+                    f"Corrupt spillover security alert row seq={seq} discarded",
+                    recoverable=True,
+                    corrupt_spillover_events=self._corrupt_spillover_events,
+                )
+                return None
+
+            # Delete ONLY after successful decode & Alert construction.
+            conn.execute("DELETE FROM defense_alert_spillover WHERE seq = ?", (seq,))
+            conn.commit()
+            return alert
 
     def _has_spilled_alerts(self) -> bool:
         try:
@@ -359,6 +381,21 @@ class DefenseEngine:
         return loaded
 
     def _pop_alert_fair(self) -> Optional[tuple[str, Any]]:
+        """Schedule RAM and SQLite spilled alerts fairly (1:1 alternation) so spillover never starves."""
+        if self._prefer_spilled_alert:
+            self._prefer_spilled_alert = False
+            spilled = self._pop_spilled_alert()
+            if spilled is not None:
+                self._consecutive_alerts += 1
+                return ("alert", spilled)
+            try:
+                alert = self._alert_queue.get_nowait()
+                self._consecutive_alerts += 1
+                return ("alert", alert)
+            except queue.Empty:
+                return None
+
+        self._prefer_spilled_alert = True
         try:
             alert = self._alert_queue.get_nowait()
             self._consecutive_alerts += 1
@@ -497,7 +534,8 @@ class DefenseEngine:
         if signals:
             signals.extend(self.ml.temporal.observe_signals(signals, workload=wl.label))
 
-        # 5. Trusted-baseline update (NEVER learn from suspicious ticks!)
+        # 5. Trusted-baseline update (NEVER learn from suspicious ticks; auto-freeze on long-term drift)
+        was_frozen = self.profiles.is_frozen(wl.label)
         has_suspicious_signal = any(s.severity in {"warning", "critical"} for s in signals) or ml_res.is_anomalous
         self.profiles.update(
             wl.label,
@@ -515,6 +553,35 @@ class DefenseEngine:
             confidence=wl.confidence,
             trusted=not has_suspicious_signal,
         )
+
+        # If long-term drift just froze this workload's baseline, persist immediately,
+        # record degraded health, and emit a baseline_long_term_drift warning signal.
+        if not was_frozen and self.profiles.is_frozen(wl.label):
+            finfo = self.profiles.frozen_report(wl.label) or {}
+            drifted_list = finfo.get("drifted_metrics", [])
+            self.profiles.save()
+            self._last_profile_save = time.monotonic()
+            self._health.record_degraded(
+                f"Workload '{wl.label}' baseline frozen due to long-term drift ({'; '.join(drifted_list)})",
+                recoverable=True,
+                frozen_workload=wl.label,
+            )
+            signals.append(
+                DetectionSignal(
+                    source="baseline_deviation",
+                    rule_id="baseline_long_term_drift",
+                    title=f"Long-term baseline drift froze '{wl.label}' learning",
+                    description=(
+                        f"Cumulative drift detected against trusted anchor for '{wl.label}': "
+                        f"{'; '.join(drifted_list)}. Baseline updates frozen pending operator review or rollback."
+                    ),
+                    severity="warning",
+                    confidence=0.62,
+                    workload=wl.label,
+                    evidence={"frozen_report": finfo},
+                )
+            )
+            has_suspicious_signal = True
 
         # Periodically persist learned profiles every 60 seconds
         if time.monotonic() - self._last_profile_save >= 60.0:

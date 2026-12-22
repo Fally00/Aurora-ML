@@ -244,7 +244,7 @@ class ResponseEngine:
         return cancelled
 
     def reset_emergency_disable(self, *, actor: str = "operator") -> None:
-        with self._lock:
+        with self._exec_lock, self._lock:
             self._emergency_disabled = False
             if self._emergency_file.exists():
                 self._emergency_file.unlink(missing_ok=True)
