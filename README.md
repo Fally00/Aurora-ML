@@ -1,50 +1,103 @@
-# Aurora-ML
+<div align="center">
 
-Aurora is a **local-first, workload-aware, ML-driven Windows endpoint defense platform** with an on-demand, GPU-only conversational assistant. It combines 1 Hz hardware and process telemetry, OS filesystem and Windows Event Log monitoring, workload-contextual behavioral profiling, pure-NumPy local machine learning, multi-source incident correlation, and strictly guarded, reversible response modes (`OBSERVE`, `ASSIST`, `AUTO`).
+<img src="aurora/gui/static/logo.png" alt="Aurora-ML Logo" width="136" />
 
-> **Architecture & Aurora-4B guides:** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [docs/AURORA_4B_TRAINING.md](docs/AURORA_4B_TRAINING.md)
-> **Default posture is safe:** Aurora starts in **`OBSERVE`** mode and never modifies the host unless an operator explicitly enables `ASSIST` (explicit approval per action) or `AUTO` (strict multi-source high-confidence reversible containment).
+# AURORA-ML
+
+**Local-First, Workload-Aware Windows Endpoint Defense & Autonomous Response Platform**
+
+[![CI](https://img.shields.io/github/actions/workflow/status/Fally00/Aurora-ML/ci.yml?branch=main&style=flat-square&label=CI&logo=githubactions&logoColor=white)](https://github.com/Fally00/Aurora-ML/actions/workflows/ci.yml)
+![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0ea5e9?style=flat-square&logo=windows&logoColor=white)
+![Python](https://img.shields.io/badge/Python-3.12-1e293b?style=flat-square&logo=python&logoColor=38bdf8)
+![Tests](https://img.shields.io/badge/Tests-204%20Passed-10b981?style=flat-square)
+![Default Mode](https://img.shields.io/badge/Default%20Posture-OBSERVE%20(Safe)-0f172a?style=flat-square)
+![ML Runtime](https://img.shields.io/badge/ML%20Runtime-Pure%20NumPy%20%7C%20Zero%20Pickle-6366f1?style=flat-square)
+
+<br />
+
+[Architecture](#system-architecture) &nbsp;&bull;&nbsp;
+[Safety Model](#operating-modes--safety-invariants) &nbsp;&bull;&nbsp;
+[Quick Start](#quick-start) &nbsp;&bull;&nbsp;
+[Aurora-4B Assistant](#aurora-4b-on-demand-gpu-assistant) &nbsp;&bull;&nbsp;
+[Benchmarks](#measured-performance) &nbsp;&bull;&nbsp;
+[Validation Matrix](#validation-status-matrix) &nbsp;&bull;&nbsp;
+[Threat Model](#threat-model-limitations--roadmap)
+
+</div>
 
 ---
 
-## Validation Status Matrix
+Aurora-ML is a self-contained, local-first Windows endpoint detection and response (EDR) platform designed around a strict operational principle: **understand what the machine is doing before deciding whether behavior is suspicious — and never allow an uncorroborated ML score to modify the host.**
 
-Aurora distinguishes clearly between what is implemented, mocked, host-validated, and still pending:
+It fuses 1 Hz system/GPU telemetry, OS filesystem notifications, Windows Event Log subscriptions, process/network lifecycle tracking, workload-contextual baselines, pure-NumPy local machine learning, multi-source incident correlation, reversible host containment, a native Desktop/Tray UI over authenticated loopback IPC, and an on-demand GPU-only conversational assistant (**Aurora-4B**).
 
-| Capability | Implemented | Unit / Integration / Safety Tests | Validated on Windows Host | Validated Under Multi-Workload Soak / Hardware |
-|---|---|---|---|---|
-| Storage WAL, thread ownership, SQL validation | Yes | Yes (core stabilization & concurrency suite) | Yes | Partial (short live runs; 7-day rollover tested via mocks) |
-| Collector v2 + NVML GPU telemetry | Yes | Yes | Yes (live RTX NVML verified: util, temp, VRAM) | Pending 10-min multi-workload hardware soak |
-| LibreHardwareMonitor CPU package temp | Yes | Yes (mocked WMI) | Degrades cleanly when LHM is not running | Pending host run with LHM WMI active |
-| Process & network lifecycle trackers | Yes | Yes (incl. argument-aware cmdline credential redaction & 24h incident expiry) | Process tracker live; network table requires host (non-sandbox) | Pending elevated multi-workload soak |
-| Module B watchdog file monitor | Yes | Yes (ephemeral scratch suppression, delete-burst escalation, persistent mark-normal) | Yes (real Windows scenario runner) | Pending sustained high-churn workload soak |
-| Windows Event Log subscriptions (1102, 104, 7045, 4697, 4698, 4720, 4732, 5001) | Yes | Yes (mocked Win32 APIs) | Degrades cleanly without elevation | Pending elevated Windows Event Log soak |
-| Workload classification + per-workload baselines + drift freeze & durable rollback | Yes | Yes (probationary guard, persistent trusted snapshots, drift freeze across restarts) | Yes (live benchmark ticks) | Pending 5-workload labeled hardware recordings |
-| Local pure-NumPy Isolation Forest + Softmax + SHA-256 Registry + Rollback | Yes | Yes (tamper/pickle rejection, purged splits) | Yes (0.26 ms mean inference; local + SWEAT/CICIDS models trained & verified) | Pending evaluation on multi-day 5-workload host recordings |
-| Multi-source incident correlation & priority-fair event ingestion | Yes | Yes (Priority 1 alert SQLite spillover + 1:1 fair scheduling + snapshot anti-starvation) | Yes (SQLite persistence + UI/IPC inspection) | Pending adversarial red-team test VM validation |
-| Autonomous response (`OBSERVE` / `ASSIST` / `AUTO`), allowlists, undo, SHA-256 audit log | Yes | Yes (HMAC vault restore, symlink/reparse rejection, fail-closed PID identity, serialized panic/reset/undo, Win32 ACLs) | Quarantine vault live; `netsh` & process suspend tested via mocks/injectors | Pending elevated live firewall & isolated VM adversarial testing |
-| On-demand GPU Assistant (`a` screen, Desktop GUI tab, `aurora chat`, `aurora llm`) | Yes | Yes (prompt-injection, gaming/VRAM governor, Win32 Job Object, SHA-256 tamper, Aurora-4B dataset verifier & eval harness) | Yes (grounded mode + live RTX 5050 VRAM probe verified) | Pending live `llama-server.exe` + `Aurora-4B-Defender-Q4_K_M.gguf` token-speed soak |
-| Desktop GUI / Win32 Tray / Loopback IPC, Textual TUI, CLI, & `--onedir` bundle | Yes | Yes (`204 passed`, `> 75%` coverage, CI min `65%`, adversarial safety suite) | Yes (`dist\Aurora\Aurora.exe` + `aurora-cli.exe` built & smoke-tested in CI) | Pending CI release signing/distribution |
+| Idle CPU Overhead | Peak Host RSS | Mean ML Inference | Assistant Standby VRAM | Retention & Hygiene | Default Posture |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+| **`0.066%`** *(budget `< 1.0%`)* | **`74.4 MB`** *(budget `< 200 MB`)* | **`0.258 ms`** *(pure NumPy)* | **`0 MB`** *(on-demand unload)* | **7d WAL / 24h cmdline scrub** | **`OBSERVE`** *(read-only)* |
+
+> [!IMPORTANT]
+> **Safe by Default:** Aurora boots in **`OBSERVE`** mode and performs zero host modifications unless an operator explicitly enables `ASSIST` (human approval required per action) or `AUTO` (multi-source corroborated, allowlist-checked, reversible containment only). See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for full lifecycle and thread-ownership guarantees.
 
 ---
 
-## Architecture Overview
+## System Architecture
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for component ownership rules, thread/storage lifecycle guarantees, and data-flow diagrams.
+```mermaid
+flowchart LR
+    subgraph SENSORS["1. Telemetry & Sensors"]
+        COL["Collector v2 (1 Hz)<br/>CPU · RAM · Disk · Net · NVML GPU"]
+        FM["Module B FileMonitor<br/>OS Watchdog · Scratch Suppression"]
+        EL["Windows Event Log<br/>1102 · 104 · 7045 · 4697 · 4698 · 5001"]
+        PN["Process & Network Trackers<br/>PPID Ancestry · SHA-256 · Redacted Cmdline"]
+    end
+
+    subgraph ENGINE["2. Priority-Fair DefenseEngine"]
+        Q1["Priority 1: Security Alerts<br/>RAM Queue + Durable SQLite Spillover"]
+        Q2["Priority 2: Telemetry Snapshots<br/>1:1 Fair Spillover & Anti-Starvation"]
+        WL["Workload & Baseline Engine<br/>6 Classes · Probationary Guard · Drift Freeze"]
+        ML["Detection & Correlation<br/>Pure-NumPy IForest · Temporal · Noisy-OR"]
+    end
+
+    subgraph RESPONSE["3. Policy & Reversible Containment"]
+        POL["SafetyPolicy<br/>Dynamic OS Roots · Symlink/Reparse Guard"]
+        RESP["Serialized ResponseEngine<br/>Per-Action Locks · Durable Panic/Reset"]
+        EXEC["Fail-Closed ActionExecutor<br/>PID Identity · HMAC Vault · TTL Firewall"]
+        AUD["SHA-256 Hash-Chained Audit Log"]
+    end
+
+    subgraph INTERFACES["4. Operator Surfaces"]
+        IPC["Loopback IPC (127.0.0.1 Bearer)<br/>Desktop GUI · Win32 Tray · Thin CLI"]
+        LLM["Aurora-4B Assistant<br/>GPU-Only Worker · Win32 Job Object · Grounded Fallback"]
+    end
+
+    COL --> Q2
+    FM --> Q1
+    EL --> Q1
+    PN --> ENGINE
+    Q1 --> ML
+    Q2 --> WL --> ML
+    ML --> POL --> RESP --> EXEC --> AUD
+    ENGINE <--> IPC
+    IPC <--> LLM
+    LLM -. "Propose-Only (SafetyPolicy)" .-> RESP
+```
+
+<details>
+<summary><strong>Repository Layout &amp; Component Ownership</strong></summary>
 
 ```text
 aurora/
   __main__.py          python -m aurora entry point
   health.py            Thread-safe component health & staleness registry
-  engine.py            Priority-aware DefenseEngine (alert SQLite spillover, fair scheduling, synchronized lifecycle)
+  engine.py            Priority-aware DefenseEngine (SQLite alert spillover, fair scheduling, synchronized lifecycle)
   ipc.py               Authenticated 127.0.0.1 loopback HTTP + SSE server, 60-sample ring buffer, thin RPC client
   incidents.py         Entity-graph correlator, noisy-OR scoring, SQLite incident store, explanations
   telemetry/
-    process_tracker.py Process lifecycle, PPID ancestry, LRU SHA-256 exe hash cache, argument-aware cmdline redaction
+    process_tracker.py Process lifecycle, PPID ancestry, LRU SHA-256 exe cache, argument-aware cmdline redaction
     network_tracker.py Active inet sockets, durations, external endpoint ownership
   workload/
     classifier.py      6-class workload classifier (idle/browsing/compile/gaming/stress/unknown) + hysteresis
-    profiles.py        Per-workload EWMA + MAD baselines, probationary drift guard, persistent snapshots & drift freeze
+    profiles.py        EWMA + MAD baselines, probationary drift guard, persistent trusted snapshots & drift freeze
   ml/
     features.py        Versioned 16-feature schema (v1) with SHA-256 schema fingerprint
     models.py          Pure-NumPy IsolationForest & SoftmaxWorkloadModel (zero pickle)
@@ -73,26 +126,52 @@ aurora/
     audit.py           Append-only SHA-256 hash-chained audit trail (response_audit.jsonl)
     engine.py          Serialized approval, per-action undo, TTL expiry, durable emergency panic/reset switch
 Core/                  SystemSnapshotV2 and Alert schemas
-Data/                  Collector v2, WAL MetricsDB (7-day retention + 24h cmdline scrubbing), Module B FileMonitor, EventLog listener
-installer/             Windows installer script (install_aurora.ps1, uninstall_aurora.ps1, Aurora.iss, aurora.ico)
-scripts/               Scenarios, benchmarks, external ML training, Aurora-4B dataset generator/verifier/QLoRA + Aurora_4B_Colab.ipynb
+Data/                  Collector v2, WAL MetricsDB (7-day retention + 24h cmdline scrub), Module B FileMonitor, EventLog listener
+installer/             Windows installer (install_aurora.ps1, uninstall_aurora.ps1, Aurora.iss, aurora.ico)
+scripts/               Scenarios, benchmarks, external ML training, Aurora-4B dataset/verifier/QLoRA + Aurora_4B_Colab.ipynb
 aurora_cli.py          CLI entry point (ui, engine, stop, run, chat, llm, status, alerts, incidents, train, models, actions, mode, panic, approve, undo, audit, health)
 aurora_desktop.py      Windowless primary Desktop & System Tray entrypoint for Aurora.exe
 aurora_ui.py           Textual live terminal dashboard
-Models/PROVENANCE.md   Audit record of removed legacy SIT-Py .pkl files & current artifact contract
+Models/PROVENANCE.md   Audit record of removed legacy .pkl files & current JSON+NPZ artifact contract
 ```
+
+</details>
 
 ---
 
-## Requirements & Installation
+## Operating Modes & Safety Invariants
 
-- **OS:** Windows 10 or 11 (64-bit) for native filesystem, NVML, WMI, Event Log, and firewall capabilities. Portable unit tests also run on Linux CI.
+| Mode | Telemetry & Baselines | Incidents & Explanations | Host Containment | Human Approval |
+| :--- | :---: | :---: | :--- | :--- |
+| **`OBSERVE`** *(default)* | Active | Active | **Never modifies host** | N/A |
+| **`ASSIST`** | Active | Active | Queues reversible proposals | **Mandatory per action** |
+| **`AUTO`** | Active | Active | Strictly multi-source (`>= 2` independent sources, confidence `>= 0.85`) | Downgrades to approval if uncertain |
+
+### Hardened Security Invariants
+
+1. **No ML-Only or Fabricated-Source Remediation:** Statistical/ML-only incidents are strictly capped at confidence `<= 0.65` and never trigger host actions. Assistant and manual proposals (`assistant_proposal`, `operator_manual`) never count as telemetry corroboration and can never execute unattended in `AUTO`.
+2. **Independent Defense-in-Depth Enforcement:** Both `SafetyPolicy` and `ActionExecutor` / `QuarantineVault` independently enforce immutable Windows process allowlists (`lsass.exe`, `csrss.exe`, `svchost.exe`, `MsMpEng.exe`, `explorer.exe`, PID `<= 4`, Aurora self), dynamically derived OS directories (`SystemRoot`, `ProgramFiles`, `ProgramData`, `SystemDrive\Boot|EFI`), symlinks/junctions/Win32 reparse points, and loopback/private IPs.
+3. **Fail-Closed Process Identity Verification:** `suspend_process` and `undo` (`resume`) verify live `create_time`, `name`, and normalized `exe_path` fail-closed. PID reuse or `AccessDenied` aborts immediately without touching the process.
+4. **Authenticated Quarantine Vault & Restore Integrity:** `quarantine_file` verifies `(st_ino, st_dev, st_size, st_mtime_ns)` pre-move and checks post-move SHA-256, signs canonical metadata with a 32-byte per-vault HMAC-SHA256 key (`meta_hmac`), applies restrictive Windows `icacls` / POSIX `0o700`/`0o600` ACLs, and requires exact canonical match against the authoritative `ActionRecord.target` before restoring.
+5. **Serialized Panic, Reset, Approval & Undo:** `emergency_disable()`, `reset_emergency_disable()`, `approve_action()`, `reject_action()`, `undo_action()`, and `_execute_and_record()` share consistent `_exec_lock` + per-action locking. Panic cancels **all** pending DB rows (no row cap), fails closed if durable marker persistence fails, and automatically reverts availability blocks (`suspend_process`, `block_endpoint`) while keeping quarantined files vaulted.
+6. **Priority-Fair Ingestion & Sensitive Telemetry Hygiene:** Security alerts enter a dedicated Priority 1 queue with durable SQLite spillover (`defense_alert_spillover`), decode-before-delete semantics, and 1:1 fair scheduling alongside snapshot anti-starvation. Process command lines undergo argument-aware credential redaction and 24-hour incident expiry scrubbing (`[EXPIRED]`).
+7. **Workload-Aware Anti-Poisoning & Persistent Drift Freeze:** Suspicious ticks and unflagged spikes (`|z| > 4.0`) are blocked from updating mature baselines. Cumulative long-term drift automatically freezes that workload's learning, persists `frozen_workloads` across restarts, and supports durable rollback to preserved trusted snapshots.
+
+---
+
+## Quick Start
+
+### Prerequisites & Dependency Separation
+
+- **OS:** Windows 10 / 11 (64-bit) for native filesystem, NVML, WMI, Event Log, Win32 tray, and firewall capabilities. Portable unit tests also run on Linux CI.
 - **Python:** 3.12 (64-bit).
-- **Dependencies are separated by purpose:**
-  - `requirements.txt` — pinned production runtime dependencies (pure NumPy inference + `pillow` for tray icons; **no pandas, scikit-learn, or PyTorch required at runtime**).
-  - `requirements-train.txt` — optional offline tabular dataset preprocessing/comparison dependencies (`pandas`, `scikit-learn`).
-  - `requirements-llm-train.txt` — optional GPU QLoRA fine-tuning dependencies (`torch`, `transformers`, `peft`, `bitsandbytes`, `datasets`) for training Aurora-4B in an isolated CUDA env or Colab (never bundled into `Aurora.exe`).
-  - `requirements-dev.txt` — development, testing, linting, typing, and PyInstaller packaging (`pytest`, `pytest-cov`, `ruff`, `mypy`, `pyinstaller`).
+
+| File | Scope |
+| :--- | :--- |
+| `requirements.txt` | Pinned production runtime dependencies (pure NumPy inference + `pillow`; **no pandas, scikit-learn, or PyTorch**). |
+| `requirements-train.txt` | Optional offline tabular dataset preprocessing & external comparison (`pandas`, `scikit-learn`). |
+| `requirements-llm-train.txt` | Optional GPU QLoRA fine-tuning stack (`torch`, `transformers`, `peft`, `bitsandbytes`, `datasets`) — never bundled into `Aurora.exe`. |
+| `requirements-dev.txt` | Testing, coverage, linting, static typing, and PyInstaller packaging (`pytest`, `ruff`, `mypy`, `pyinstaller`). |
 
 ```powershell
 py -3.12 -m venv .venv
@@ -100,195 +179,149 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-For development and tests:
+### Launching Desktop GUI, Engine, CLI & Response Controls
 
 ```powershell
-.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
-```
-
----
-
-## Running Aurora Locally
-
-Invoke Aurora via either `python -m aurora` or `aurora_cli.py` (both share the exact same CLI):
-
-```powershell
-# Launch native Desktop GUI + background engine + Windows system tray (safe OBSERVE default)
+# Native Desktop GUI + background engine + Windows system tray (safe OBSERVE default)
 .\.venv\Scripts\python.exe -m aurora ui
 .\.venv\Scripts\python.exe -m aurora ui --tab assistant
 
-# Run background defense engine headlessly (or with tray) and stop cleanly via loopback IPC
+# Background engine & clean loopback IPC shutdown
 .\.venv\Scripts\python.exe -m aurora engine --mode observe
 .\.venv\Scripts\python.exe -m aurora stop
 
-# Launch Textual terminal dashboard or plain alert stream
+# Textual terminal dashboard or plain alert stream
 .\.venv\Scripts\python.exe -m aurora run --mode observe
 .\.venv\Scripts\python.exe -m aurora run --mode assist --tag compile
 .\.venv\Scripts\python.exe -m aurora run --plain --quiet
 
-# Inspect live status, health, alerts, and correlated incidents
+# Operational inspection
 .\.venv\Scripts\python.exe -m aurora status
 .\.venv\Scripts\python.exe -m aurora health
 .\.venv\Scripts\python.exe -m aurora alerts --limit 20
-.\.venv\Scripts\python.exe -m aurora incidents --limit 20
 .\.venv\Scripts\python.exe -m aurora incidents --inspect <incident-id-prefix>
 ```
 
-### Training & Managing Local ML Models
-
-Models are never shipped as untrusted `.pkl` binaries (see [Models/PROVENANCE.md](Models/PROVENANCE.md)). Train models locally from collected SQLite telemetry or a preprocessed CSV using chronological purged splits:
+<details>
+<summary><strong>Model Lifecycle, Containment, Audit &amp; TUI Command Reference</strong></summary>
 
 ```powershell
-# Train anomaly + workload models from Aurora's SQLite database
+# Train local pure-NumPy anomaly & workload models (chronological purged splits, zero pickle)
 .\.venv\Scripts\python.exe -m aurora train --model-type all
-
-# Or train from a CSV file
-.\.venv\Scripts\python.exe -m aurora train --csv Data/datasets/aurora_resource_local.csv --model-type all
-
-# List, SHA-256 verify, or roll back models
 .\.venv\Scripts\python.exe -m aurora models list
 .\.venv\Scripts\python.exe -m aurora models verify
 .\.venv\Scripts\python.exe -m aurora models rollback anomaly_global
-```
 
-### Operating Modes, Approvals, Undo, and Audit Verification
-
-```powershell
-# Switch protection mode (OBSERVE | ASSIST | AUTO)
+# Mode switching, operator approval, one-command undo, panic, and SHA-256 audit chain verification
 .\.venv\Scripts\python.exe -m aurora mode assist
-
-# Inspect pending/executed actions, explicitly approve, or revert in one command
 .\.venv\Scripts\python.exe -m aurora actions --limit 20
 .\.venv\Scripts\python.exe -m aurora approve <action-id>
 .\.venv\Scripts\python.exe -m aurora undo <action-id>
-
-# Emergency kill-switch (forces OBSERVE, cancels pending actions, writes lock marker)
-.\.venv\Scripts\python.exe -m aurora panic
 .\.venv\Scripts\python.exe -m aurora panic --revert-active
-
-# Inspect or cryptographically verify the SHA-256 hash-chained audit trail
-.\.venv\Scripts\python.exe -m aurora audit --limit 25
 .\.venv\Scripts\python.exe -m aurora audit --verify
 ```
 
-### Conversational Assistant (GPU-Only On-Demand + Grounded Fallback)
+**Textual Dashboard Keys:** `a` Assistant (`Esc` closes & unloads GPU worker) · `q` Quit · `Tab`/`↑`/`↓` Navigate · `i` Inspect incident · `c` Expand console · `n`/`d` Mark normal / Dismiss alert · `p` Pause · `x` Emergency panic · `:`/`/` Command bar.
 
-Press **`a`** inside the dashboard (or run `aurora chat`) to open the dedicated Assistant console:
+**Command Bar:** `status`, `mode <observe|assist|auto>`, `panic`, `unpanic`, `incidents [n]`, `inspect [id]`, `actions [n]`, `approve <id>`, `reject <id>`, `undo <id>`, `models`, `health`, `workloads`, `alerts [n]`, `tag <idle|gaming|compile|browsing|stress>`, `filter <info|warn|crit|all>`, `normal [id]`, `dismiss [id]`, `pause`, `resume`, `clear`, `help`, `quit`.
+
+</details>
+
+---
+
+## Aurora-4B: On-Demand GPU Assistant
+
+Aurora embeds a **GPU-only, zero-standby-VRAM** conversational defense advisor (`Aurora-4B-Defender-Q4_K_M.gguf`, ~2.6 GB weights / ~3.3 GB VRAM on an 8 GB NVIDIA GPU) with an automatic zero-weight deterministic fallback.
+
+- **True `0 MB` VRAM Unload:** `llama-server.exe` runs as an isolated child process attached to a **Win32 Job Object (`KILL_ON_JOB_CLOSE`)** with `--n-gpu-layers 999`. Closing chat (`Esc` / `/exit`), entering a `gaming` workload, or hitting the idle timeout terminates the worker immediately so Windows + CUDA reclaim 100% of VRAM and RAM.
+- **Hardware & Workload Barriers:** Requires a dedicated NVIDIA GPU with `>= 3800 MB` free VRAM and blocks GPU loading during `gaming`. Otherwise seamlessly answers in grounded zero-weight mode over live SQLite telemetry and incidents.
+- **Hybrid Grounded + General Mode:** Live questions about *this PC* stay strictly grounded inside sanitized `<UNTRUSTED_TELEMETRY>` delimiters (neutralizing prompt-injection breakouts), while general Windows, security, networking, and systems questions are answered naturally.
+- **Propose-Only Boundary:** The assistant has zero shell or filesystem access. Containment suggestions emit structured `PROPOSAL:` JSON validated deterministically by `SafetyPolicy` and held for explicit operator `/approve <id>`.
 
 ```powershell
-# Standalone Assistant console (loads GPU LLM on open, unloads to 0 MB VRAM on /exit)
+# Standalone Assistant console (loads GPU worker on open, unloads to 0 MB VRAM on /exit)
 .\.venv\Scripts\python.exe -m aurora chat
 .\.venv\Scripts\python.exe -m aurora chat --ask "Are there any active incidents?"
 
-# Install, inspect, or SHA-256 verify the external GPU runtime (llama-server.exe + Aurora-4B or 3B Q4 GGUF)
+# Install, inspect, or SHA-256 verify the external CUDA llama-server.exe + GGUF model
 .\.venv\Scripts\python.exe -m aurora llm status
-.\.venv\Scripts\python.exe -m aurora llm install --server <path-or-https-url-to-llama-server-cuda.zip> --model <path-or-https-url-to-gguf>
+.\.venv\Scripts\python.exe -m aurora llm install --server <path-or-url-to-llama-server-cuda.zip> --model <path-to-Aurora-4B-Defender-Q4_K_M.gguf> --model-name Aurora-4B-Defender-Q4_K_M.gguf --model-sha256 <sha256>
 .\.venv\Scripts\python.exe -m aurora llm verify
 ```
 
-- **True 0 MB VRAM unload:** `llama-server.exe` runs as a child process attached to a Win32 Job Object (`KILL_ON_JOB_CLOSE`), offloading 100% of layers to VRAM (`--n-gpu-layers 999`). Closing the assistant (`Esc` / `/exit`), entering `gaming` workload, or hitting the idle timeout terminates the child process immediately so Windows + CUDA reclaim 100% of VRAM and worker RAM.
-- **Hybrid grounded + general Q&A:** Live questions about this PC (processes, metrics, alerts, incidents) stay strictly grounded in `<UNTRUSTED_TELEMETRY>`, while general Windows/cybersecurity/tech questions are answered freely.
-- **Custom Aurora-4B training pipeline:** Generate anonymized local or Gemini-distilled conversations ([scripts/generate_aurora_llm_dataset.py](scripts/generate_aurora_llm_dataset.py)), run automated `SafetyPolicy` + grounding verification ([scripts/verify_aurora_llm_dataset.py](scripts/verify_aurora_llm_dataset.py)), and fine-tune/export `Aurora-4B-Defender-Q4_K_M.gguf` locally ([scripts/train_aurora_4b_qlora.py](scripts/train_aurora_4b_qlora.py)) or with 1-click free Google Colab ([scripts/Aurora_4B_Colab.ipynb](scripts/Aurora_4B_Colab.ipynb) — [Open in Colab](https://colab.research.google.com/github/Fally00/Aurora-ML/blob/main/scripts/Aurora_4B_Colab.ipynb); full guide: [docs/AURORA_4B_TRAINING.md](docs/AURORA_4B_TRAINING.md)).
-- **Grounded zero-weight fallback:** If no dedicated NVIDIA GPU is present, VRAM is low (`< 3800 MB`), workload is `gaming`, or the local LLM isn't installed yet, Aurora seamlessly answers using its zero-weight deterministic grounded assistant over live SQLite telemetry and incidents.
-- **Propose-only safety:** Proposed fixes (e.g., quarantining a malicious file) always pass through `SafetyPolicy`, require explicit operator `/approve <id>`, remain reversible via `/undo <id>`, and are logged to the SHA-256 `response_audit.jsonl`.
+### Training Custom Aurora-4B Weights
 
-### Dashboard Keys & Commands
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Fally00/Aurora-ML/blob/main/scripts/Aurora_4B_Colab.ipynb)
 
-| Key | Action |
-|---|---|
-| `a` | Open dedicated Assistant console (`Esc` closes & unloads GPU worker) |
-| `q` | Quit and shut down cleanly |
-| `Tab` / `↑` `↓` | Navigate panels and tables |
-| `i` | Inspect latest incident explanation and timeline |
-| `c` | Expand / shrink dashboard console pane |
-| `n` / `d` | Mark selected alert normal / dismiss alert |
-| `p` | Pause or resume dashboard refresh |
-| `x` | Emergency panic disable (forces `OBSERVE`) |
-| `:` or `/` | Focus the command bar (`Esc` to leave) |
-
-Command-bar commands: `status`, `mode <observe|assist|auto>`, `panic`, `unpanic`, `incidents [n]`, `inspect [id]`, `actions [n]`, `approve <id>`, `reject <id>`, `undo <id>`, `models`, `health`, `workloads`, `alerts [n]`, `tag <idle|gaming|compile|browsing|stress>`, `filter <info|warn|crit|all>`, `normal [id]`, `dismiss [id]`, `pause`, `resume`, `clear`, `help`, `quit`.
+1. **Generate & verify training data** ([generate_aurora_llm_dataset.py](scripts/generate_aurora_llm_dataset.py), [verify_aurora_llm_dataset.py](scripts/verify_aurora_llm_dataset.py)) — validates every conversation against `SafetyPolicy` and splits into leakage-free `train.jsonl` / `val.jsonl` / `test.jsonl`.
+2. **Fine-tune & export `Q4_K_M` GGUF** via the 1-click Colab T4/L4 notebook ([scripts/Aurora_4B_Colab.ipynb](scripts/Aurora_4B_Colab.ipynb)) or local CUDA CLI ([scripts/train_aurora_4b_qlora.py](scripts/train_aurora_4b_qlora.py)). Full instructions: [docs/AURORA_4B_TRAINING.md](docs/AURORA_4B_TRAINING.md).
 
 ---
 
-## Detection & Safety Principles
+## Measured Performance
 
-1. **Workload-contextual evaluation:** Aurora classifies `idle`, `browsing`, `compile`, `gaming`, `stress`, or abstains to `unknown` when ambiguous. High CPU during `compile` is evaluated against the learned `compile` profile, not `idle`. `idle` has an explicit positive definition of low CPU, GPU, and network quietness.
-2. **Anti-poisoning baseline guard & persistent drift freeze:** Observations carrying anomaly or `warning`/`critical` signals are rejected, extreme unflagged spikes (`|z| > 4.0`) are blocked by a probationary guard, and cumulative long-term drift automatically freezes updates for that workload (persisted across restarts) until an operator reviews or rolls back to a preserved trusted snapshot.
-3. **No ML-only or synthetic-source remediation:** Incident confidence uses noisy-OR combination across independent telemetry sources (`process_behavior`, `network_behavior`, `file_monitor`, `event_log`, `ml_anomaly`, `baseline_deviation`, `temporal`). Statistical/ML-only incidents are capped at `<= 0.65`, and manual/assistant proposals (`assistant_proposal`, `operator_manual`) never count as telemetry corroboration and can never execute unattended in `AUTO`.
-4. **Immutable OS allowlists & symlink/reparse defenses:** Critical Windows system and security processes (`lsass.exe`, `csrss.exe`, `svchost.exe`, `MsMpEng.exe`, `explorer.exe`, etc.), dynamically derived OS directories (`SystemRoot`, `ProgramFiles`, `ProgramData`, `SystemDrive\Boot|EFI`, Aurora's own paths), symlinks/junctions/reparse points, and loopback/private IPs are always denied independently by both `SafetyPolicy` and `ActionExecutor` / `QuarantineVault`.
-5. **Fail-closed reversible containment & serialized panic:**
-   - `suspend_process`: verifies live `create_time`, `name`, and `exe_path` fail-closed before both suspend and resume (prevents PID-reuse and `AccessDenied` bypasses).
-   - `quarantine_file`: verifies pre- and post-move SHA-256, signs vault metadata with a per-vault HMAC-SHA256 key, applies restrictive Windows `icacls` / POSIX `0o700`/`0o600` ACLs, and requires exact canonical match against the authoritative `ActionRecord.target` on restore.
-   - `block_endpoint`: named single-IP Windows Firewall rule with automatic TTL expiry.
-   - Emergency panic (`panic`) is mutually serialized with `approve`, `undo`, `reset`, and execution, fails closed if durable persistence fails, cancels all pending actions, and reverts availability blocks (`suspend_process`, `block_endpoint`) without auto-releasing quarantined files.
-6. **Priority-fair ingestion & sensitive telemetry hygiene:** Security alerts use a Priority 1 queue with durable SQLite spillover and 1:1 fair scheduling (preventing both spillover starvation and snapshot starvation). Process command lines undergo argument-aware credential redaction and 24-hour incident expiry scrubbing (`[EXPIRED]`).
+Measured on a 24-logical-CPU Windows 11 laptop (**NVIDIA GeForce RTX 5050 Laptop GPU**) with live NVML telemetry and a 64-tree pure-NumPy Isolation Forest loaded (`python -m scripts.benchmark_defender --multi-workload --seconds 8`):
+
+| Workload Phase | Mean CPU Overhead | Peak RSS | Collection Latency (mean / p95) | ML Inference (mean / max) | Dropped Events | Shutdown | Budget |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`idle`** | **0.066%** | **74.40 MB** | 17.5 ms / 25.8 ms | **0.258 ms** / 0.314 ms | 0 | 0.093 s | **PASS** |
+| **`cpu_burst`** | **0.066%** | **74.72 MB** | 11.9 ms / 16.0 ms | **0.257 ms** / 0.319 ms | 0 | 0.125 s | **PASS** |
+| **`io_burst`** | **0.082%** | **74.85 MB** | 15.4 ms / 16.0 ms | **0.253 ms** / 0.348 ms | 0 | 0.110 s | **PASS** |
+
+### External Benchmark Evaluation (`scripts/train_external_models.py`)
+
+Evaluated under strict leakage-free group splits (`Data/datasets/preprocessing_manifest.json`, 40k sampled rows per split, saved as SHA-256-verified JSON+NPZ):
+
+- **SWEAT Resource Classifier** (`cpu` / `disk` / `memory`, 476 unseen runs): `61.4%` test accuracy, `0.613` macro-F1 (val `58.5%` / `0.566`).
+- **CICIDS-2017 Network Intrusion** (strict capture-day separation): `89.3%` validation accuracy (`0.886` macro-F1, `99.9%` validation attack recall), dropping to `56.8%` on the unseen test day's attack profile — explicitly documented to illustrate real-world distribution shift rather than inflated random-split scores.
 
 ---
 
-## Measured Performance (Live Windows Multi-Workload Host)
+## Validation Status Matrix
 
-Measured with `.\.venv\Scripts\python.exe -m scripts.benchmark_defender --multi-workload --seconds 8` on a 24-logical-CPU Windows 11 laptop (NVIDIA GeForce RTX 5050 Laptop GPU) with live NVML GPU telemetry and a 64-tree pure-NumPy Isolation Forest loaded while running external CPU and disk/RAM I/O load subprocesses:
+| Subsystem | Implemented | Automated Tests | Host Validated (Windows 11) | Remaining Validation |
+| :--- | :---: | :--- | :--- | :--- |
+| WAL Storage, Thread Ownership, 7d Retention & 24h Cmdline Scrub | Yes | Concurrency, SQL validation, retention | Yes | Multi-day rollover soak |
+| Collector v2 + NVML GPU + Optional LHM WMI | Yes | Unit + degraded fallback | Live RTX 5050 NVML verified | 10-min multi-workload + LHM soak |
+| Process/Network Trackers + Argument-Aware Cmdline Redaction | Yes | Redaction, lifecycle, PID reuse | Process tracker live | Elevated network soak |
+| Module B Watchdog File Monitor + Event Log Listener | Yes | Scratch suppression, delete-burst, mocked Win32 logs | Real Windows scenario runner | Elevated Event Log soak |
+| Workload Engine + Probationary Guard + Persistent Drift Freeze | Yes | Drift freeze across restarts, rollback | Live benchmark ticks | Labeled 5-workload recordings |
+| Local Pure-NumPy ML + SHA-256 Registry + Purged Splits | Yes | Tamper/pickle rejection, rollback | `0.26 ms` mean inference | Multi-day host calibration |
+| Priority-Fair DefenseEngine (SQLite Alert Spillover + Anti-Starvation) | Yes | Spillover fairness, stuck-worker timeout | SQLite persistence + IPC | Adversarial red-team VM |
+| Response Engine + HMAC Vault + Fail-Closed Identity + Serialized Panic | Yes | Adversarial suite (`204 passed`) | Live quarantine vault + Win32 ACLs | Elevated live `netsh` + VM red-team |
+| Desktop GUI, Win32 Tray, Loopback IPC, Textual TUI, `--onedir` Bundle | Yes | IPC auth, slim CLI, CI Windows & Linux | `dist\Aurora\Aurora.exe` + `aurora-cli.exe` | Code-signed release distribution |
+| Aurora-4B GPU Assistant & QLoRA/Colab Pipeline | Yes | SafetyPolicy dataset gate, Win32 Job Object | Grounded mode + RTX 5050 VRAM probe | Live `Aurora-4B` GGUF token-speed soak |
 
-| Phase | Mean CPU Overhead | Peak RSS | Collection Latency (mean / p95) | ML Inference (mean / max) | Dropped Events | Shutdown | Budget |
-|---|---:|---:|---:|---:|---:|---:|---|
-| `idle` | **0.066%** | **74.40 MB** | 17.5 ms / 25.8 ms | **0.258 ms** / 0.314 ms | 0 | 0.093 s | PASS |
-| `cpu_burst` | **0.066%** | **74.72 MB** | 11.9 ms / 16.0 ms | **0.257 ms** / 0.319 ms | 0 | 0.125 s | PASS |
-| `io_burst` | **0.082%** | **74.85 MB** | 15.4 ms / 16.0 ms | **0.253 ms** / 0.348 ms | 0 | 0.110 s | PASS |
+---
 
-Target budgets: `< 1.0%` normalized CPU overhead, `< 200 MB` peak `Aurora.exe` host RSS (GPU LLM worker RAM/VRAM tracked separately only while chat is open), `0` dropped events.
-
-Re-run on your own machine or monitor a running PID with:
+## Testing, CI & Windows Packaging
 
 ```powershell
-.\.venv\Scripts\python.exe -m scripts.benchmark_defender --multi-workload --seconds 15
-.\.venv\Scripts\python.exe -m scripts.overhead --pid <Aurora-PID> --minutes 5
-```
-
-### External Benchmark Training (`scripts/train_external_models.py`)
-
-Honoring the leakage-free `train`/`validation`/`test` group splits from `Data/datasets/preprocessing_manifest.json` (40k sampled rows per split, saved as SHA-256-verified JSON+NPZ under `Data/models/external/`):
-
-- **SWEAT Resource Classifier** (`cpu`/`disk`/`memory`, 476 held-out unseen benchmark runs): `61.4%` test accuracy, `0.613` test macro-F1 (val `58.5%` / `0.566`).
-- **CICIDS-2017 Network Intrusion** (strictly split by capture file/day): `89.3%` validation accuracy (`0.886` macro-F1, `99.9%` attack recall on the validation day), dropping to `56.8%` on the completely unseen test day's attack profile — illustrating why file-grouped evaluation is essential instead of leaky random splits.
-
----
-
-## Testing, Quality Checks & Packaging
-
-```powershell
-# Full unit, integration, and safety test suite with coverage
+# Full unit, integration, and adversarial safety suite with coverage (CI minimum: 65%)
 .\.venv\Scripts\python.exe -m pytest tests/ --cov=aurora --cov=Core --cov=Data --cov=aurora_cli --cov=aurora_ui --cov-report=term-missing
 
-# Static checks
+# Static analysis
 .\.venv\Scripts\python.exe -m ruff check aurora Core Data scripts aurora_cli.py aurora_ui.py config.py
 .\.venv\Scripts\python.exe -m mypy
 
-# Safe isolated Module B real filesystem notification scenarios
+# Safe isolated real Windows filesystem notification scenarios
 .\.venv\Scripts\python.exe -m scripts.run_scenarios --scenario watched-edit --scenario startup-executable --scenario bulk-copy
 
 # Build fast --onedir Windows bundle (dist\Aurora\Aurora.exe + dist\Aurora\aurora-cli.exe)
 .\build_aurora.ps1
 
-# Install bundled Aurora locally (Start Menu shortcut + optional login tray startup)
+# Install locally (Start Menu shortcut + optional login tray startup)
 .\installer\install_aurora.ps1
 ```
 
----
-
-## Configuration & Runtime Paths
-
-- `AURORA_MACHINE_ID`: sets the collector machine identifier (defaults to `laptop`; set to `auto` to use the host's `socket.gethostname()`).
-- Source checkout runtime directory: `Data/` (SQLite DB in `Data/db/aurora_metrics.db`, rotating log `Data/db/aurora.log`, audit log `Data/db/response_audit.jsonl`, models `Data/models/`, profiles `Data/workload_profiles.json`, quarantine `Data/quarantine/`).
-- Packaged `Aurora.exe` runtime directory: `%LOCALAPPDATA%\Aurora\Data`.
-- Watcher rules: [Data/watcher_config.json](Data/watcher_config.json).
+**Runtime Paths:** Source checkouts write to `Data/` (`Data/db/aurora_metrics.db`, `Data/db/response_audit.jsonl`, `Data/models/`, `Data/workload_profiles.json`, `Data/quarantine/`). Packaged builds write to `%LOCALAPPDATA%\Aurora\Data`. Set `AURORA_MACHINE_ID=auto` to derive the machine identifier from `socket.gethostname()`.
 
 ---
 
-## Known Limitations, Threat Model & Roadmap
+## Threat Model, Limitations & Roadmap
 
-- **Integrity vs. authenticity (trust model):** SHA-256 model manifests and hash-chained `response_audit.jsonl` detect accidental corruption and partial tampering, but do **not** establish cryptographic authenticity against an attacker who already has write access to `Data/` (they could rewrite both files and recompute hashes). Asymmetric manifest signing, externally anchored audit checkpoints, and code-signed release binaries remain roadmap items.
-- **ML generalization vs. host anomaly detection:** Local Isolation Forest + per-workload baselines detect host behavioral deviations (and never trigger remediation alone), whereas external benchmark classifiers (SWEAT resource / CICIDS-2017 unseen-day intrusion at `56.8%`) are research evaluations illustrating distribution shift—not drop-in intrusion classifiers.
-- **Long-horizon hardware validation:** Live multi-workload benchmarks (`idle`, `cpu_burst`, `io_burst`) confirm CPU/RSS/latency budgets on Windows 11 + RTX 5050, while 10-minute sustained browsing/gaming/stress soak testing, elevated Windows Event Log / live `netsh` firewall verification, and isolated VM adversarial testing remain pending.
-- **Per-host model calibration:** Local models in `Data/models/` are ignored by Git and trained per machine (`python -m aurora train`). Collect additional `browsing`, `gaming`, and `stress` sessions on your host to expand workload classification beyond the initial `idle`/`compile` calibration.
-- **Kernel/ETW depth:** Aurora operates strictly in user space via `psutil`, `watchdog`, NVML, WMI, and Windows Event Log subscriptions (no kernel driver). Very short-lived (<1s) processes between poll ticks may be missed unless captured by Event Log or file watcher signals.
-- **Git history cleanup:** Legacy `.pkl` binaries have been untracked/ignored; purging them from historical commits requires a coordinated `git filter-repo` rewrite by the repository owner.
+- **Integrity vs. Authenticity:** SHA-256 model manifests, hash-chained `response_audit.jsonl`, and per-vault HMAC keys detect corruption and unauthenticated tampering, but do **not** establish cryptographic authenticity against an adversary who already holds local write/SYSTEM privileges on the host (they could modify files and keys alike). Asymmetric code/manifest signing, externally anchored audit checkpoints, and signed release installers remain roadmap items.
+- **ML Detection vs. Intrusion Classification:** Local Isolation Forest + workload baselines flag behavioral deviations (and never trigger host remediation alone). External benchmark classifiers (SWEAT / CICIDS-2017) are research evaluations demonstrating unseen-day distribution shift, not production intrusion signatures.
+- **User-Space Scope:** Aurora operates strictly in user space via `psutil`, `watchdog`, NVML, WMI, and Windows Event Log subscriptions (no kernel driver / ETW). Sub-second transient processes between poll ticks require Event Log (`4688`) or file-watcher corroboration.
+- **Pre-Production Hardware Validation:** Keep `OBSERVE` as your default posture on daily-driver machines until long-horizon multi-workload soak testing, elevated live `netsh` / Event Log verification, and isolated VM adversarial testing are completed.
+- **Git History Hygiene:** Legacy `.pkl` binaries are removed and blocked by CI; purging them from historical Git commits requires a coordinated `git filter-repo` rewrite by the repository owner.
