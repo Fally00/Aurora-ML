@@ -242,6 +242,7 @@ class SafetyPolicy:
         mode: OperatingMode,
         emergency_disabled: bool = False,
         explicit_approval: bool = False,
+        manual_proposal: bool = False,
     ) -> PolicyDecision:
         """Evaluate whether an incident's recommended action is safe and permitted."""
         rec: Mapping[str, Any] = incident.recommended_response or {}
@@ -290,16 +291,23 @@ class SafetyPolicy:
             passed.append("target_ip_not_protected")
 
         # ML score alone can NEVER justify host modification.
+        # Non-telemetry proposals (assistant_proposal / operator_manual) never count as
+        # independent telemetry corroboration and are ONLY permitted in ASSIST mode where
+        # explicit human operator approval is mandatory (never AUTO).
         if not incident.has_non_ml_corroboration():
-            failed.append("ml_only_no_host_corroboration")
-            return PolicyDecision(
-                "abstain",
-                action_type,
-                "Abstained: ML/statistical score alone never justifies host remediation.",
-                checks_passed=passed,
-                checks_failed=failed,
-            )
-        passed.append("non_ml_corroboration_present")
+            if manual_proposal and mode == "ASSIST":
+                passed.append("manual_proposal_requires_human_approval")
+            else:
+                failed.append("ml_only_no_host_corroboration")
+                return PolicyDecision(
+                    "abstain",
+                    action_type,
+                    "Abstained: ML/statistical score or uncorroborated proposal never justifies autonomous remediation.",
+                    checks_passed=passed,
+                    checks_failed=failed,
+                )
+        else:
+            passed.append("non_ml_corroboration_present")
 
         # Mode and emergency-disable gates
         if emergency_disabled:

@@ -170,6 +170,7 @@ class ResponseEngine:
         """
         reverted_ids: list[str] = []
         retained_quarantines: list[str] = []
+        persist_error: Optional[OSError] = None
         with self._exec_lock:
             with self._lock:
                 self._emergency_disabled = True
@@ -177,9 +178,12 @@ class ResponseEngine:
                 self._save_mode()
                 try:
                     self._emergency_file.parent.mkdir(parents=True, exist_ok=True)
-                    self._emergency_file.write_text("EMERGENCY_DISABLED\n", encoding="utf-8")
+                    tmp_marker = self._emergency_file.with_suffix(".tmp")
+                    tmp_marker.write_text("EMERGENCY_DISABLED\n", encoding="utf-8")
+                    os.replace(tmp_marker, self._emergency_file)
                 except OSError as exc:
-                    LOGGER.warning("Could not write emergency disable marker: %s", exc)
+                    persist_error = exc
+                    LOGGER.error("Failed to durably persist emergency disable marker: %s", exc)
 
             # Cancel EVERY pending action in the database (no 200-row cap!).
             cancelled = 0
@@ -211,14 +215,20 @@ class ResponseEngine:
                         LOGGER.warning("Could not revert action %s during emergency disable: %s", rec.action_id, exc)
 
         self.audit.append(
-            event_type="emergency_disable",
+            event_type="error" if persist_error is not None else "emergency_disable",
             mode="OBSERVE",
             actor=actor,
             summary=(
-                f"Emergency disable engaged (cancelled {cancelled} pending, "
-                f"reverted {len(reverted_ids)} active, retained {len(retained_quarantines)} quarantined)"
+                f"Emergency disable engaged in memory (durable marker persistence FAILED: {persist_error})"
+                if persist_error is not None
+                else (
+                    f"Emergency disable engaged (cancelled {cancelled} pending, "
+                    f"reverted {len(reverted_ids)} active, retained {len(retained_quarantines)} quarantined)"
+                )
             ),
             details={
+                "durable_persistence": persist_error is None,
+                "persistence_error": str(persist_error) if persist_error is not None else None,
                 "cancelled_pending": cancelled,
                 "revert_active": revert_active,
                 "include_quarantine": include_quarantine,
@@ -226,6 +236,11 @@ class ResponseEngine:
                 "retained_quarantines": retained_quarantines,
             },
         )
+        if persist_error is not None:
+            raise RuntimeError(
+                f"Emergency disable engaged in memory (cancelled {cancelled} pending), "
+                f"but durable panic marker could not be persisted: {persist_error}"
+            ) from persist_error
         return cancelled
 
     def reset_emergency_disable(self, *, actor: str = "operator") -> None:
@@ -323,13 +338,14 @@ class ResponseEngine:
         requires ``approve_action()`` before touching the host.
         """
         existing_inc = self._incidents.get_incident(incident_id)
+        proposal_source = "assistant_proposal" if actor == "assistant" else "operator_manual"
         if existing_inc is not None:
             eval_inc = Incident(
                 id=existing_inc.id,
                 title=existing_inc.title,
                 severity=existing_inc.severity,
                 confidence=max(existing_inc.confidence, self.policy.assist_confidence_threshold),
-                sources=list(existing_inc.sources) or ["file_monitor"],
+                sources=list(existing_inc.sources) or [proposal_source],
                 process_info=dict(existing_inc.process_info),
                 related_files=list(existing_inc.related_files),
                 related_network=list(existing_inc.related_network),
@@ -341,14 +357,14 @@ class ResponseEngine:
                 evidence_snapshot=dict(existing_inc.evidence_snapshot),
             )
         else:
-            # Explicit operator/assistant target without a prior correlated incident still
-            # undergoes every immutable OS allowlist & action-type check.
+            # Never fabricate telemetry sources! Tag explicitly as non-telemetry proposal
+            # so it can only enter ASSIST (human-approval-required) and never AUTO.
             eval_inc = Incident(
                 id=incident_id,
                 title=f"Proposed {action_type}",
                 severity="warning",
                 confidence=self.policy.assist_confidence_threshold,
-                sources=["file_monitor" if action_type == "quarantine_file" else "process_behavior"],
+                sources=[proposal_source],
                 recommended_response={
                     "action_type": action_type,
                     "target": dict(target),
@@ -361,6 +377,7 @@ class ResponseEngine:
             mode="ASSIST",
             emergency_disabled=self.emergency_disabled,
             explicit_approval=False,
+            manual_proposal=True,
         )
         if decision.outcome == "deny":
             self.audit.append(
@@ -450,8 +467,8 @@ class ResponseEngine:
 
                 # ALWAYS validate the exact ActionRecord action_type + target (never rely on
                 # incident.recommended_response which could differ or be absent!).
+                # Never fabricate telemetry corroboration sources.
                 stored_inc = self._incidents.get_incident(record.incident_id)
-                default_src = "file_monitor" if record.action_type == "quarantine_file" else "process_behavior"
                 validation_inc = Incident(
                     id=record.incident_id,
                     title=stored_inc.title if stored_inc is not None else f"Approved {record.action_type}",
@@ -461,7 +478,11 @@ class ResponseEngine:
                         if stored_inc is not None
                         else self.policy.assist_confidence_threshold
                     ),
-                    sources=(list(stored_inc.sources) if (stored_inc is not None and stored_inc.sources) else [default_src]),
+                    sources=(
+                        list(stored_inc.sources)
+                        if (stored_inc is not None and stored_inc.sources)
+                        else ["operator_manual"]
+                    ),
                     process_info=dict(stored_inc.process_info) if stored_inc is not None else {},
                     related_files=list(stored_inc.related_files) if stored_inc is not None else [],
                     related_network=list(stored_inc.related_network) if stored_inc is not None else [],
@@ -477,6 +498,7 @@ class ResponseEngine:
                     mode="ASSIST",
                     emergency_disabled=self.emergency_disabled,
                     explicit_approval=True,
+                    manual_proposal=True,
                 )
                 if decision.outcome in {"deny", "abstain"}:
                     record.status = "denied" if decision.outcome == "deny" else "cancelled"

@@ -23,9 +23,29 @@ from aurora.telemetry.process_tracker import ProcessRecord, ProcessTracker
 
 
 class _FakeProcess:
-    def __init__(self, pid: int, log: list[tuple[str, int]]) -> None:
+    def __init__(
+        self,
+        pid: int,
+        log: list[tuple[str, int]],
+        *,
+        name: str = "dropper.exe",
+        exe_path: str = "",
+        create_time: float = 1000.0,
+    ) -> None:
         self.pid = pid
         self.log = log
+        self._name = name
+        self._exe = exe_path
+        self._ct = create_time
+
+    def name(self) -> str:
+        return self._name
+
+    def exe(self) -> str:
+        return self._exe
+
+    def create_time(self) -> float:
+        return self._ct
 
     def suspend(self) -> None:
         self.log.append(("suspend", self.pid))
@@ -161,10 +181,19 @@ class TestSafetyPoliciesAndAutonomousModes:
             cmd_calls.append(cmd)
             return 0, "Ok.", ""
 
+        proc_registry: dict[int, tuple[str, str]] = {
+            7777: ("suspect.exe", str(tmp_path / "Temp" / "suspect.exe")),
+            8888: ("evil.exe", str(tmp_path / "Temp" / "evil.exe")),
+        }
+
+        def make_fake_proc(pid: int) -> _FakeProcess:
+            pname, pexe = proc_registry.get(pid, ("suspect.exe", str(tmp_path / "Temp" / "suspect.exe")))
+            return _FakeProcess(pid, proc_calls, name=pname, exe_path=pexe, create_time=1000.0)
+
         executor = ActionExecutor(
             vault=QuarantineVault(tmp_path / "vault"),
             command_runner=fake_cmd,
-            process_factory=lambda pid: _FakeProcess(pid, proc_calls),
+            process_factory=make_fake_proc,
             platform_name="nt",
             block_ttl_seconds=60.0,
         )

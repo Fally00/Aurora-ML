@@ -49,7 +49,13 @@ CREATE INDEX IF NOT EXISTS idx_incidents_severity ON incidents(severity, respons
 CREATE INDEX IF NOT EXISTS idx_incidents_dedupe ON incidents(dedupe_key, last_seen_epoch);
 """
 
-_STATISTICAL_ONLY_SOURCES = frozenset({"ml_anomaly", "baseline_deviation", "temporal"})
+_STATISTICAL_ONLY_SOURCES = frozenset({
+    "ml_anomaly",
+    "baseline_deviation",
+    "temporal",
+    "assistant_proposal",
+    "operator_manual",
+})
 
 
 def _utc_now() -> str:

@@ -232,7 +232,9 @@ class WorkloadProfileStore:
         }
         self._blocked_updates = 0
         self._probationary_rejections = 0
-        self._trusted_snapshots: dict[str, dict[str, Any]] = {}
+        # Bounded persistent history (up to 3 trusted snapshots per workload) for durable rollback.
+        self._trusted_snapshots: dict[str, list[dict[str, Any]]] = {}
+        self._max_snapshots_per_workload = 3
         if self._path is not None and self._path.exists():
             self.load()
 
@@ -247,25 +249,60 @@ class WorkloadProfileStore:
         return self._probationary_rejections
 
     def snapshot_trusted(self, workload: Optional[str] = None) -> list[str]:
-        """Preserve a deep copy of current mature profile(s) for future baseline rollback."""
+        """Preserve a deep copy of current mature profile(s) for durable baseline rollback."""
         saved: list[str] = []
         with self._lock:
             targets = [workload] if workload else list(self._profiles.keys())
             for lbl in targets:
                 prof = self._profiles.get(lbl)
                 if prof is not None and prof.sample_count > 0:
-                    self._trusted_snapshots[lbl] = prof.to_dict()
+                    hist = self._trusted_snapshots.setdefault(lbl, [])
+                    hist.append(prof.to_dict())
+                    if len(hist) > self._max_snapshots_per_workload:
+                        self._trusted_snapshots[lbl] = hist[-self._max_snapshots_per_workload :]
                     saved.append(lbl)
         return saved
 
-    def rollback_to_snapshot(self, workload: str) -> bool:
-        """Restore a workload profile to its last preserved trusted snapshot."""
+    def rollback_to_snapshot(self, workload: str, *, index: int = -1) -> bool:
+        """Restore a workload profile to a preserved trusted snapshot (default: latest)."""
         with self._lock:
-            snap = self._trusted_snapshots.get(workload)
-            if snap is None:
+            hist = self._trusted_snapshots.get(workload)
+            if not hist:
+                return False
+            try:
+                snap = hist[index]
+            except IndexError:
                 return False
             self._profiles[workload] = WorkloadProfile.from_dict(snap)
             return True
+
+    def detect_long_term_drift(self, workload: str, *, max_drift_z: float = 2.5) -> dict[str, Any]:
+        """Compare current profile centers against earliest retained trusted snapshot to catch slow creep."""
+        with self._lock:
+            prof = self._profiles.get(workload)
+            hist = self._trusted_snapshots.get(workload)
+            if prof is None or not hist:
+                return {"workload": workload, "drifted": False, "drifted_metrics": []}
+            anchor = WorkloadProfile.from_dict(hist[0])
+            drifted_metrics: list[str] = []
+            for name, floor in _METRIC_FLOORS.items():
+                cur_b = prof.metrics.get(name)
+                anc_b = anchor.metrics.get(name)
+                if cur_b is None or anc_b is None or anc_b.sample_count < 10:
+                    continue
+                cur_center, _ = cur_b.center_and_scale(floor)
+                anc_center, anc_scale = anc_b.center_and_scale(floor)
+                shift_z = abs(cur_center - anc_center) / max(anc_scale, floor)
+                if shift_z >= max_drift_z:
+                    drifted_metrics.append(
+                        f"{name} drifted {anc_center:.1f}->{cur_center:.1f} ({shift_z:.1f}σ)"
+                    )
+            return {
+                "workload": workload,
+                "drifted": bool(drifted_metrics),
+                "drifted_metrics": drifted_metrics,
+                "retained_snapshots": len(hist),
+            }
 
     def get_profile(self, workload: str) -> WorkloadProfile:
         with self._lock:
@@ -330,8 +367,8 @@ class WorkloadProfileStore:
                     limit = 3.5 * scale
                     clamped[name] = max(center - limit, min(center + limit, float(val)))
 
-                if workload not in self._trusted_snapshots:
-                    self._trusted_snapshots[workload] = profile.to_dict()
+                if not self._trusted_snapshots.get(workload):
+                    self._trusted_snapshots[workload] = [profile.to_dict()]
 
             profile.update(clamped, process_names, alpha=self._decay_alpha)
         return True
@@ -411,7 +448,13 @@ class WorkloadProfileStore:
                 "schema_version": PROFILE_SCHEMA_VERSION,
                 "saved_at": _utc_now(),
                 "blocked_updates": self._blocked_updates,
+                "probationary_rejections": self._probationary_rejections,
                 "profiles": {k: v.to_dict() for k, v in self._profiles.items()},
+                "trusted_snapshots": {
+                    k: list(v[-self._max_snapshots_per_workload :])
+                    for k, v in self._trusted_snapshots.items()
+                    if v
+                },
             }
         self._path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self._path.with_suffix(self._path.suffix + ".tmp")
@@ -427,11 +470,24 @@ class WorkloadProfileStore:
                 LOGGER.warning("Ignoring incompatible workload profile schema at %s", self._path)
                 return False
             profiles_raw = raw.get("profiles", {})
+            snaps_raw = raw.get("trusted_snapshots", {})
             with self._lock:
                 for label, pdata in profiles_raw.items():
                     if label in WORKLOAD_LABELS and isinstance(pdata, Mapping):
                         self._profiles[label] = WorkloadProfile.from_dict(pdata)
+                if isinstance(snaps_raw, Mapping):
+                    for label, hist in snaps_raw.items():
+                        if label not in WORKLOAD_LABELS or not isinstance(hist, list):
+                            continue
+                        validated = [
+                            WorkloadProfile.from_dict(item).to_dict()
+                            for item in hist[-self._max_snapshots_per_workload :]
+                            if isinstance(item, Mapping)
+                        ]
+                        if validated:
+                            self._trusted_snapshots[label] = validated
                 self._blocked_updates = int(raw.get("blocked_updates", 0))
+                self._probationary_rejections = int(raw.get("probationary_rejections", 0))
             return True
         except (OSError, ValueError, TypeError) as exc:
             LOGGER.warning("Could not load workload profiles from %s: %s", self._path, exc)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import queue
 import threading
@@ -149,10 +150,14 @@ class DefenseEngine:
         )
 
         self._poll_every = max(1, poll_subsystems_every_n_ticks)
-        # Priority-aware bounded queues: Priority 1 security alerts are isolated from
-        # Priority 2 periodic snapshots so telemetry bursts can never drop security alerts.
+        # Priority-aware bounded queues + durable SQLite spillover for Priority 1 alerts
+        # and fair burst scheduling so continuous alert storms cannot starve snapshots.
         self._alert_queue: queue.Queue[Alert] = queue.Queue(maxsize=max(64, queue_maxsize))
         self._snapshot_queue: queue.Queue[SystemSnapshotV2] = queue.Queue(maxsize=max(16, queue_maxsize))
+        self._max_alert_burst = 8
+        self._consecutive_alerts = 0
+        self._spillover_lock = threading.Lock()
+        self._spilled_security_events = 0
         self._queue_cond = threading.Condition()
         self._lifecycle_lock = threading.Lock()
         self._stop = threading.Event()
@@ -161,6 +166,7 @@ class DefenseEngine:
         self._dropped_security_events = 0
         self._dropped_snapshot_events = 0
         self._tick_count = 0
+        self._init_spillover_table()
         self._last_profile_save = time.monotonic()
         self._last_processes: list[ProcessRecord] = []
         self._last_connections: list[ConnectionRecord] = []
@@ -180,6 +186,72 @@ class DefenseEngine:
     @property
     def is_active(self) -> bool:
         return self._worker is not None and self._worker.is_alive()
+
+    def _init_spillover_table(self) -> None:
+        conn = self.storage.connection()
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS defense_alert_spillover (
+                   seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                   alert_json TEXT NOT NULL
+               )"""
+        )
+        conn.commit()
+
+    def _spill_alert_to_storage(self, alert: Alert) -> bool:
+        """Persist overflowed Priority 1 security alert durably into SQLite spillover."""
+        try:
+            with self._spillover_lock:
+                conn = self.storage.connection()
+                conn.execute(
+                    "INSERT INTO defense_alert_spillover (alert_json) VALUES (?)",
+                    (json.dumps(alert.to_dict(), ensure_ascii=False),),
+                )
+                conn.commit()
+                self._spilled_security_events += 1
+            return True
+        except Exception as exc:
+            LOGGER.error("Durable security alert spillover failed: %s", exc)
+            return False
+
+    def _pop_spilled_alert(self) -> Optional[Alert]:
+        """Pop the oldest durably spilled security alert from SQLite, if any."""
+        try:
+            with self._spillover_lock:
+                conn = self.storage.connection()
+                row = conn.execute(
+                    "SELECT seq, alert_json FROM defense_alert_spillover ORDER BY seq ASC LIMIT 1"
+                ).fetchone()
+                if row is None:
+                    return None
+                conn.execute("DELETE FROM defense_alert_spillover WHERE seq = ?", (row["seq"],))
+                conn.commit()
+            raw = json.loads(row["alert_json"])
+            return Alert(
+                id=str(raw.get("id", "")),
+                timestamp=str(raw.get("timestamp", "")),
+                module=str(raw.get("module", "module_b")),
+                severity=raw.get("severity", "warning"),
+                title=str(raw.get("title", "")),
+                signals=dict(raw.get("signals") or {}),
+                grouped_count=int(raw.get("grouped_count", 1)),
+            )
+        except Exception as exc:
+            LOGGER.warning("Could not drain spilled security alert: %s", exc)
+            return None
+
+    def _has_spilled_alerts(self) -> bool:
+        try:
+            with self._spillover_lock:
+                row = self.storage.connection().execute(
+                    "SELECT 1 FROM defense_alert_spillover LIMIT 1"
+                ).fetchone()
+                return row is not None
+        except Exception:
+            return False
+
+    @property
+    def spilled_security_events(self) -> int:
+        return self._spilled_security_events
 
     @property
     def dropped_security_events(self) -> int:
@@ -201,6 +273,7 @@ class DefenseEngine:
         snap.details["snapshot_queue_depth"] = self._snapshot_queue.qsize()
         snap.details["dropped_events"] = self.dropped_events
         snap.details["dropped_security_events"] = self._dropped_security_events
+        snap.details["spilled_security_events"] = self._spilled_security_events
         snap.details["dropped_snapshot_events"] = self._dropped_snapshot_events
         return snap
 
@@ -222,21 +295,30 @@ class DefenseEngine:
             return False
 
     def submit_alert(self, alert: Alert) -> bool:
-        """Non-blocking Priority 1 submission from FileMonitor / EventLog worker."""
+        """Priority 1 submission with durable SQLite spillover when RAM queue is saturated."""
         try:
             self._alert_queue.put_nowait(alert)
             with self._queue_cond:
                 self._queue_cond.notify()
             return True
         except queue.Full:
+            if self._spill_alert_to_storage(alert):
+                self._health.record_degraded(
+                    "Defense engine security alert queue saturated; spilling alerts durably to SQLite",
+                    recoverable=True,
+                    spilled_security_events=self._spilled_security_events,
+                )
+                with self._queue_cond:
+                    self._queue_cond.notify()
+                return True
             self._dropped_security_events += 1
             LOGGER.error(
-                "DefenseEngine Priority-1 security alert queue full; dropped alert %s (total=%d)",
+                "DefenseEngine Priority-1 security alert queue & spillover failed; dropped alert %s (total=%d)",
                 alert.title,
                 self._dropped_security_events,
             )
             self._health.record_degraded(
-                "Defense engine security alert queue full; security event lost",
+                "Defense engine security alert queue full and spillover failed; security event lost",
                 recoverable=True,
                 dropped_security_events=self._dropped_security_events,
                 dropped_events=self.dropped_events,
@@ -276,33 +358,49 @@ class DefenseEngine:
         self.workload_engine.set_ml_model(self.ml.workload_model)
         return loaded
 
+    def _pop_alert_fair(self) -> Optional[tuple[str, Any]]:
+        try:
+            alert = self._alert_queue.get_nowait()
+            self._consecutive_alerts += 1
+            return ("alert", alert)
+        except queue.Empty:
+            spilled = self._pop_spilled_alert()
+            if spilled is not None:
+                self._consecutive_alerts += 1
+                return ("alert", spilled)
+            return None
+
+    def _pop_snapshot(self) -> Optional[tuple[str, Any]]:
+        try:
+            snap = self._snapshot_queue.get_nowait()
+            self._consecutive_alerts = 0
+            return ("snapshot", snap)
+        except queue.Empty:
+            return None
+
     def _dequeue_next(self, timeout: float = 0.2) -> Optional[tuple[str, Any]]:
-        """Always dequeue Priority 1 security alerts before Priority 2 telemetry snapshots."""
-        try:
-            return ("alert", self._alert_queue.get_nowait())
-        except queue.Empty:
-            pass
-        try:
-            return ("snapshot", self._snapshot_queue.get_nowait())
-        except queue.Empty:
-            pass
+        """Weighted fair priority scheduler: prioritizes alerts without starving snapshots."""
+        # If we already served a burst of alerts and a snapshot is waiting, yield 1 slot
+        # to snapshots so telemetry/workload updates are never starved during alert floods.
+        if self._consecutive_alerts >= self._max_alert_burst and not self._snapshot_queue.empty():
+            snap_item = self._pop_snapshot()
+            if snap_item is not None:
+                return snap_item
+
+        item = self._pop_alert_fair() or self._pop_snapshot()
+        if item is not None:
+            return item
 
         with self._queue_cond:
             if (
                 self._alert_queue.empty()
                 and self._snapshot_queue.empty()
+                and not self._has_spilled_alerts()
                 and not self._stop.is_set()
             ):
                 self._queue_cond.wait(timeout=timeout)
 
-        try:
-            return ("alert", self._alert_queue.get_nowait())
-        except queue.Empty:
-            pass
-        try:
-            return ("snapshot", self._snapshot_queue.get_nowait())
-        except queue.Empty:
-            return None
+        return self._pop_alert_fair() or self._pop_snapshot()
 
     def _run_loop(self) -> None:
         try:
@@ -310,6 +408,7 @@ class DefenseEngine:
                 not self._stop.is_set()
                 or not self._alert_queue.empty()
                 or not self._snapshot_queue.empty()
+                or self._has_spilled_alerts()
             ):
                 item = self._dequeue_next(timeout=0.2)
                 if item is None:

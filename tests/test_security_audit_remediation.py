@@ -505,3 +505,166 @@ class TestSecondReviewUndoSerializationAndRetention:
             assert reloaded.process_info.get("name") == "tool.exe"
         finally:
             db.close_all()
+
+
+class TestRoundTwoFindingsAThroughG:
+    def test_finding_a_restore_treats_metadata_as_untrusted(self, tmp_path: Path) -> None:
+        import json as _json
+
+        src = tmp_path / "Temp" / "sample.exe"
+        src.parent.mkdir(exist_ok=True)
+        src.write_bytes(b"BENIGN_BYTES")
+
+        vault = QuarantineVault(tmp_path / "vault")
+        vault.quarantine(src, action_id="act_safe_01", evidence={})
+        meta_path = tmp_path / "vault" / "act_safe_01" / "metadata.json"
+        orig_meta = _json.loads(meta_path.read_text(encoding="utf-8"))
+
+        # 1. Path traversal action_id rejected
+        with pytest.raises(ValueError, match="Unsafe quarantine action_id"):
+            vault.restore("../act_safe_01")
+
+        # 2. Tampered vault_path pointing outside the vault -> rejected!
+        outside = tmp_path / "outside.bin"
+        outside.write_bytes(b"BENIGN_BYTES")
+        bad_vp = dict(orig_meta, vault_path=str(outside))
+        meta_path.write_text(_json.dumps(bad_vp), encoding="utf-8")
+        with pytest.raises(PermissionError, match="outside quarantine vault"):
+            vault.restore("act_safe_01")
+
+        # 3. Tampered original_path pointing into C:\Windows\System32 -> rejected!
+        bad_orig = dict(orig_meta, original_path=r"C:\Windows\System32\hijack.exe")
+        meta_path.write_text(_json.dumps(bad_orig), encoding="utf-8")
+        with pytest.raises(PermissionError, match="protected path"):
+            vault.restore("act_safe_01")
+
+        # 4. Restore valid metadata -> succeeds cleanly
+        meta_path.write_text(_json.dumps(orig_meta), encoding="utf-8")
+        restored = vault.restore("act_safe_01")
+        assert Path(restored).exists()
+
+    def test_finding_b_process_identity_fails_closed_on_access_denied(self, tmp_path: Path) -> None:
+        import psutil as _psutil
+
+        class _DeniedProc(_FakeProc):
+            def create_time(self) -> float:
+                raise _psutil.AccessDenied(pid=self._pid)
+
+        denied = _DeniedProc(pid=3333, name="evil.exe", exe_path=str(tmp_path / "evil.exe"), create_time=1000.0)
+        executor = ActionExecutor(vault=QuarantineVault(tmp_path / "vault"), process_factory=lambda _pid: denied)
+        rec = ActionRecord(
+            incident_id="inc-denied",
+            action_type="suspend_process",
+            target={"pid": 3333, "name": "evil.exe", "exe_path": str(tmp_path / "evil.exe"), "create_time": 1000.0},
+            justification="test",
+            mode="ASSIST",
+        )
+        with pytest.raises(RuntimeError, match="fail-closed"):
+            executor.execute(rec)
+        assert denied.suspended is False
+
+    def test_finding_c_emergency_disable_surfaces_persistence_failure(self, tmp_path: Path) -> None:
+        db, _mgr, resp = _make_response_engine(tmp_path)
+        try:
+            # Make emergency marker path a directory so atomic write fails with OSError
+            resp._emergency_file.mkdir(parents=True, exist_ok=True)
+            with patch("aurora.response.engine.os.replace", side_effect=OSError("disk read-only")):
+                with pytest.raises(RuntimeError, match="durable panic marker could not be persisted"):
+                    resp.emergency_disable(actor="operator")
+            # In-memory emergency state MUST still be engaged!
+            assert resp.emergency_disabled is True
+            assert resp.mode == "OBSERVE"
+        finally:
+            db.close_all()
+
+    def test_finding_d_alert_spillover_and_anti_starvation_fair_scheduling(self, tmp_path: Path) -> None:
+        db = MetricsDB(str(tmp_path / "spill.db"))
+        engine = DefenseEngine(
+            db,
+            models_dir=str(tmp_path / "models"),
+            profiles_path=str(tmp_path / "profiles.json"),
+            queue_maxsize=16,  # alert queue maxsize = 64
+        )
+        try:
+            # Submit 70 alerts (> 64 RAM queue) -> overflow spills durably to SQLite, 0 dropped!
+            for i in range(70):
+                ok = engine.submit_alert(
+                    Alert(module="module_b", severity="warning", title=f"Alert {i}")
+                )
+                assert ok is True
+            assert engine.spilled_security_events == 6
+            assert engine.dropped_security_events == 0
+
+            # Enqueue a snapshot too and verify anti-starvation yields 1 snapshot after max_alert_burst!
+            engine.submit_snapshot(SystemSnapshotV2(cpu_pct=15.0, ram_pct=45.0, disk_pct=50.0))
+            kinds = [engine._dequeue_next(timeout=0.05)[0] for _ in range(10)]  # type: ignore[index]
+            assert "snapshot" in kinds, f"Snapshots starved during alert flood: {kinds}"
+            assert kinds[:8] == ["alert"] * 8 and kinds[8] == "snapshot"
+        finally:
+            db.close_all()
+
+    def test_finding_e_persistent_trusted_snapshots_and_long_term_drift(self, tmp_path: Path) -> None:
+        prof_file = tmp_path / "profiles.json"
+        store1 = WorkloadProfileStore(prof_file, maturity_samples=30)
+        for _ in range(35):
+            store1.update("idle", {"cpu_pct": 5.0, "ram_pct": 40.0}, confidence=0.95, trusted=True)
+        store1.snapshot_trusted("idle")
+
+        # Simulate gradual slow creep below single-tick z=4.0 threshold
+        for step in range(40):
+            store1.update("idle", {"cpu_pct": 18.0 + step * 0.25, "ram_pct": 40.0}, confidence=0.95, trusted=True)
+        store1.save()
+
+        # Reload in a brand-new WorkloadProfileStore (simulating Aurora restart)
+        store2 = WorkloadProfileStore(prof_file, maturity_samples=30)
+        drift = store2.detect_long_term_drift("idle", max_drift_z=1.5)
+        assert drift["drifted"] is True
+        assert drift["retained_snapshots"] >= 1
+
+        # Durable rollback restores original ~5% baseline even after restart!
+        assert store2.rollback_to_snapshot("idle", index=0) is True
+        assert store2.get_profile("idle").metrics["cpu_pct"].ewma_mean < 7.0
+
+    def test_finding_f_post_move_hash_detects_in_place_modification_race(self, tmp_path: Path) -> None:
+        src = tmp_path / "Temp" / "racy.exe"
+        src.parent.mkdir(exist_ok=True)
+        src.write_bytes(b"ORIGINAL_BYTES")
+
+        vault = QuarantineVault(tmp_path / "vault")
+        import shutil as _shutil
+
+        real_move = _shutil.move
+
+        def mutating_move(a: str, b: str) -> str:
+            res = real_move(a, b)
+            # Simulate attacker mutating content right as file moved
+            Path(b).write_bytes(b"TAMPERED_BYTES")
+            return res
+
+        with patch("aurora.response.actions.shutil.move", side_effect=mutating_move):
+            with pytest.raises(RuntimeError, match="modified in-place during quarantine move"):
+                vault.quarantine(src, action_id="act_race_01", evidence={})
+
+    def test_finding_g_assistant_proposal_never_counts_as_telemetry_corroboration(self, tmp_path: Path) -> None:
+        from aurora.incidents import Incident
+
+        pol = SafetyPolicy()
+        inc = Incident(
+            title="Assistant proposed quarantine",
+            severity="warning",
+            confidence=0.95,
+            sources=["assistant_proposal", "operator_manual"],
+            recommended_response={
+                "action_type": "quarantine_file",
+                "target": {"path": str(tmp_path / "Temp" / "uncorroborated.exe")},
+            },
+        )
+        # Never counts as telemetry corroboration and NEVER executes in AUTO!
+        assert inc.has_non_ml_corroboration() is False
+        dec_auto = pol.evaluate(inc, mode="AUTO", manual_proposal=True)
+        assert dec_auto.outcome == "abstain"
+
+        # Permitted ONLY in ASSIST where explicit human operator approval is mandatory!
+        dec_assist = pol.evaluate(inc, mode="ASSIST", manual_proposal=True, explicit_approval=False)
+        assert dec_assist.outcome == "require_approval"
+        assert "manual_proposal_requires_human_approval" in dec_assist.checks_passed

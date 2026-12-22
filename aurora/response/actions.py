@@ -74,6 +74,24 @@ class ActionRecord:
         }
 
 
+def _restrict_path_mode(path: Path, mode: int) -> None:
+    """Apply owner-only POSIX permissions (Windows relies on user-private profile ACLs)."""
+    if os.name != "nt":
+        try:
+            os.chmod(path, mode)
+        except OSError:
+            pass
+
+
+def _is_within_dir(target: Path, parent: Path) -> bool:
+    """Return True iff resolved ``target`` is strictly contained within resolved ``parent``."""
+    try:
+        target.resolve().relative_to(parent.resolve())
+        return True
+    except ValueError:
+        return False
+
+
 class QuarantineVault:
     """Controlled, hash-verified, symlink-safe, reversible file quarantine vault."""
 
@@ -89,6 +107,8 @@ class QuarantineVault:
         evidence: dict[str, Any],
         policy: Optional[SafetyPolicy] = None,
     ) -> dict[str, Any]:
+        if not _RULE_SAFE_RE.fullmatch(action_id):
+            raise ValueError(f"Unsafe quarantine action_id: {action_id!r}")
         pol = policy or self._policy
         raw = Path(file_path)
 
@@ -117,55 +137,128 @@ class QuarantineVault:
         digest = _sha256_file(src)
         size = st_before.st_size
 
-        # 2. Re-verify file identity immediately before move (TOCTOU mitigation).
+        # 2. Re-verify file identity (including mtime_ns) immediately before move (TOCTOU guard).
         is_link_now, link_reason_now = is_reparse_or_symlink(raw)
         if is_link_now:
             raise PermissionError(f"Target changed into symlink/reparse point before move: {link_reason_now}")
         st_now = os.lstat(raw)
-        if (st_now.st_ino, st_now.st_dev, st_now.st_size) != (st_before.st_ino, st_before.st_dev, st_before.st_size):
+        if (
+            st_now.st_ino,
+            st_now.st_dev,
+            st_now.st_size,
+            st_now.st_mtime_ns,
+        ) != (
+            st_before.st_ino,
+            st_before.st_dev,
+            st_before.st_size,
+            st_before.st_mtime_ns,
+        ):
             raise RuntimeError(f"Target file changed between validation and quarantine: {raw}")
 
+        self.vault_dir.mkdir(parents=True, exist_ok=True)
+        _restrict_path_mode(self.vault_dir, 0o700)
         item_dir = self.vault_dir / action_id
         item_dir.mkdir(parents=True, exist_ok=False)
+        _restrict_path_mode(item_dir, 0o700)
         # Store with neutral .quarantined suffix so it cannot be executed accidentally.
         vault_payload = item_dir / "payload.quarantined"
         shutil.move(str(src), str(vault_payload))
+        _restrict_path_mode(vault_payload, 0o600)
+
+        # 3. Finding F: verify post-move payload hash matches pre-move hash!
+        post_move_sha = _sha256_file(vault_payload)
+        if post_move_sha != digest:
+            # Record quarantined forensic artifact with actual hash, then surface race error.
+            meta_err = {
+                "action_id": action_id,
+                "original_path": str(src),
+                "vault_path": str(vault_payload.resolve()),
+                "sha256": post_move_sha,
+                "expected_pre_move_sha256": digest,
+                "file_size": vault_payload.stat().st_size,
+                "quarantined_at": _utc_now(),
+                "modified_during_move": True,
+                "evidence": evidence,
+            }
+            meta_file = item_dir / "metadata.json"
+            meta_file.write_text(json.dumps(meta_err, indent=2), encoding="utf-8")
+            _restrict_path_mode(meta_file, 0o600)
+            raise RuntimeError(f"Target file modified in-place during quarantine move: {raw}")
 
         meta = {
             "action_id": action_id,
             "original_path": str(src),
-            "vault_path": str(vault_payload),
-            "sha256": digest,
+            "vault_path": str(vault_payload.resolve()),
+            "sha256": post_move_sha,
             "file_size": size,
             "quarantined_at": _utc_now(),
             "evidence": evidence,
         }
-        (item_dir / "metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        meta_file = item_dir / "metadata.json"
+        meta_file.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        _restrict_path_mode(meta_file, 0o600)
         return meta
 
-    def restore(self, action_id: str) -> str:
-        item_dir = self.vault_dir / action_id
+    def restore(self, action_id: str, *, policy: Optional[SafetyPolicy] = None) -> str:
+        """Restore a quarantined payload after treating metadata.json as untrusted input."""
+        if not _RULE_SAFE_RE.fullmatch(action_id):
+            raise ValueError(f"Unsafe quarantine action_id: {action_id!r}")
+        pol = policy or self._policy
+
+        vault_root = self.vault_dir.resolve()
+        item_dir = (self.vault_dir / action_id).resolve()
+        if not _is_within_dir(item_dir, vault_root):
+            raise PermissionError(f"Quarantine item escapes vault directory: {action_id!r}")
+
         meta_path = item_dir / "metadata.json"
         if not meta_path.exists():
             raise FileNotFoundError(f"No quarantine metadata found for action {action_id}")
+        is_meta_link, meta_link_why = is_reparse_or_symlink(meta_path)
+        if is_meta_link:
+            raise PermissionError(f"Refusing symlink quarantine metadata: {meta_link_why}")
+
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        vault_payload = Path(meta["vault_path"])
-        original = Path(meta["original_path"])
-        if not vault_payload.exists():
-            raise FileNotFoundError(f"Quarantined payload missing at {vault_payload}")
+        if not isinstance(meta, dict):
+            raise ValueError(f"Malformed quarantine metadata for {action_id}")
+        if str(meta.get("action_id", "")) != action_id:
+            raise PermissionError(f"Quarantine metadata action_id mismatch for {action_id}")
 
-        actual_sha = _sha256_file(vault_payload)
-        if actual_sha != meta["sha256"]:
+        # 1. Independently validate vault_path containment inside this item's vault directory!
+        expected_payload = (item_dir / "payload.quarantined").resolve()
+        recorded_vault_raw = str(meta.get("vault_path", "")).strip()
+        if not recorded_vault_raw:
+            raise ValueError(f"Missing vault_path in quarantine metadata for {action_id}")
+        recorded_payload = Path(recorded_vault_raw)
+        is_vp_link, vp_link_why = is_reparse_or_symlink(recorded_payload)
+        if is_vp_link:
+            raise PermissionError(f"Refusing symlink vault payload: {vp_link_why}")
+        if not _is_within_dir(recorded_payload, vault_root) or recorded_payload.resolve() != expected_payload:
+            raise PermissionError(f"Untrusted vault_path outside quarantine vault rejected: {recorded_vault_raw!r}")
+        if not expected_payload.exists() or not expected_payload.is_file():
+            raise FileNotFoundError(f"Quarantined payload missing at {expected_payload}")
+
+        # 2. Independently validate original_path against current SafetyPolicy & symlink rules!
+        original_raw = str(meta.get("original_path", "")).strip()
+        if not original_raw:
+            raise ValueError(f"Missing original_path in quarantine metadata for {action_id}")
+        original = Path(original_raw)
+        is_orig_link, orig_link_why = is_reparse_or_symlink(original)
+        if is_orig_link:
+            raise PermissionError(f"Refusing to restore to symlink/junction target: {orig_link_why}")
+        prot, prot_why = pol.is_protected_path(str(original))
+        if prot:
+            raise PermissionError(f"Refusing to restore into protected path {original}: {prot_why}")
+
+        # 3. Verify SHA-256 integrity of payload before moving.
+        expected_sha = str(meta.get("sha256", "")).strip()
+        actual_sha = _sha256_file(expected_payload)
+        if not expected_sha or actual_sha != expected_sha:
             raise RuntimeError(f"Quarantine integrity mismatch for {action_id}")
-
-        is_link, link_reason = is_reparse_or_symlink(original.parent)
-        if is_link:
-            raise PermissionError(f"Refusing to restore into symlink/junction directory: {link_reason}")
 
         original.parent.mkdir(parents=True, exist_ok=True)
         if os.path.lexists(original):
             raise FileExistsError(f"Destination already exists, refusing to overwrite: {original}")
-        shutil.move(str(vault_payload), str(original))
+        shutil.move(str(expected_payload), str(original))
         meta["restored_at"] = _utc_now()
         meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
         return str(original)
@@ -207,24 +300,27 @@ class ActionExecutor:
         expected: dict[str, Any],
         enforce_allowlist: bool = True,
     ) -> dict[str, Any]:
-        """Verify live process instance matches expected identity (prevents PID reuse attacks)."""
-        live_name = ""
-        live_exe = ""
+        """Fail-closed live process instance identity check (prevents PID reuse & access-denied bypass)."""
+        live_name: Optional[str] = None
+        live_exe: Optional[str] = None
         live_ct: Optional[float] = None
 
         if hasattr(proc, "name") and callable(proc.name):
             try:
-                live_name = str(proc.name() or "")
+                val = str(proc.name() or "").strip()
+                live_name = val or None
             except (psutil.Error, OSError):
-                live_name = ""
+                live_name = None
         if hasattr(proc, "exe") and callable(proc.exe):
             try:
-                live_exe = str(proc.exe() or "")
+                val = str(proc.exe() or "").strip()
+                live_exe = val or None
             except (psutil.Error, OSError):
-                live_exe = ""
+                live_exe = None
         if hasattr(proc, "create_time") and callable(proc.create_time):
             try:
-                live_ct = float(proc.create_time())
+                ct_val = float(proc.create_time())
+                live_ct = ct_val if ct_val > 0.0 else None
             except (psutil.Error, OSError, TypeError, ValueError):
                 live_ct = None
 
@@ -237,8 +333,14 @@ class ActionExecutor:
             if prot:
                 raise PermissionError(f"Executor refused protected process PID {pid}: {why}")
 
+        # Fail CLOSED: if an expected identity attribute was recorded, live retrieval
+        # MUST succeed and match — unavailable/access-denied attributes NEVER pass!
         exp_ct = expected.get("create_time")
-        if exp_ct is not None and float(exp_ct) > 0.0 and live_ct is not None and live_ct > 0.0:
+        if exp_ct is not None and float(exp_ct) > 0.0:
+            if live_ct is None:
+                raise RuntimeError(
+                    f"Cannot verify live create_time for PID {pid} (access denied or unavailable); aborting fail-closed."
+                )
             if abs(live_ct - float(exp_ct)) > 1.0:
                 raise RuntimeError(
                     f"Process identity mismatch for PID {pid} (PID reused: expected create_time "
@@ -246,14 +348,23 @@ class ActionExecutor:
                 )
 
         exp_name = str(expected.get("name", "")).strip()
-        if exp_name and live_name and live_name.casefold() != exp_name.casefold():
-            raise RuntimeError(
-                f"Process identity mismatch for PID {pid} (PID reused: expected name {exp_name!r}, "
-                f"live {live_name!r}); aborting."
-            )
+        if exp_name:
+            if live_name is None:
+                raise RuntimeError(
+                    f"Cannot verify live process name for PID {pid} (access denied or unavailable); aborting fail-closed."
+                )
+            if live_name.casefold() != exp_name.casefold():
+                raise RuntimeError(
+                    f"Process identity mismatch for PID {pid} (PID reused: expected name {exp_name!r}, "
+                    f"live {live_name!r}); aborting."
+                )
 
         exp_exe = str(expected.get("exe_path", "")).strip()
-        if exp_exe and live_exe:
+        if exp_exe:
+            if live_exe is None:
+                raise RuntimeError(
+                    f"Cannot verify live exe_path for PID {pid} (access denied or unavailable); aborting fail-closed."
+                )
             if SafetyPolicy._norm(live_exe) != SafetyPolicy._norm(exp_exe):
                 raise RuntimeError(
                     f"Process identity mismatch for PID {pid} (PID reused: expected exe {exp_exe!r}, "
@@ -333,7 +444,7 @@ class ActionExecutor:
             return record
 
         if action == "quarantine_file":
-            self.vault.restore(record.action_id)
+            self.vault.restore(record.action_id, policy=self._policy)
             record.status = "reverted"
             record.reverted_at = _utc_now()
             return record
