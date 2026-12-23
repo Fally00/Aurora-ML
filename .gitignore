@@ -56,6 +56,7 @@ Data/ipc_state.json
 Data/webui_profile/
 Data/icons/
 Data/workload_tag.txt
+Data/workload_profiles.json
 installer/aurora.ico
 
 # Logs

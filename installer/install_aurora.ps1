@@ -6,7 +6,7 @@
     adds Aurora to user PATH, and optionally enables silent System Tray autostart.
 #>
 param(
-    [string]$SourceDir = (Join-Path (Split-Path $PSScriptRoot -Parent) "dist\Aurora"),
+    [string]$SourceDir = "",
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA "Programs\Aurora"),
     [switch]$Autostart,
     [switch]$Launch
@@ -14,8 +14,16 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+if (-not $SourceDir) {
+    if (Test-Path (Join-Path $PSScriptRoot "Aurora.exe")) {
+        $SourceDir = $PSScriptRoot
+    } else {
+        $SourceDir = Join-Path (Split-Path $PSScriptRoot -Parent) "dist\Aurora"
+    }
+}
+
 if (-not (Test-Path (Join-Path $SourceDir "Aurora.exe"))) {
-    throw "Built bundle not found at $SourceDir. Run .\build_aurora.ps1 first."
+    throw "Built bundle not found at $SourceDir. Run .\build_aurora.ps1 first or download a release archive."
 }
 
 # Stop any running instance cleanly before updating files (handles both old and new EXE names)

@@ -2,7 +2,9 @@
 ; Compile with: "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\Aurora.iss
 
 #define MyAppName "Aurora Defender"
-#define MyAppVersion "2.0.0"
+#ifndef MyAppVersion
+  #define MyAppVersion "2.0.0"
+#endif
 #define MyAppPublisher "Aurora-ML"
 #define MyAppExeName "Aurora.exe"
 #define MyAppCliName "aurora-cli.exe"
@@ -33,7 +35,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "Create a &Desktop shortcut"; GroupDescription: "Additional shortcuts:"
 Name: "autostart"; Description: "Start Aurora minimized in System Tray on Windows login"; GroupDescription: "Background protection:"; Flags: checkedonce
-Name: "addpath"; Description: "Add Aurora CLI (`Aurora.exe`) to your user PATH"; GroupDescription: "Command-line access:"; Flags: checkedonce
+Name: "addpath"; Description: "Add Aurora CLI (aurora-cli.exe) to your user PATH"; GroupDescription: "Command-line access:"; Flags: checkedonce
 
 [Files]
 Source: "..\dist\Aurora\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs

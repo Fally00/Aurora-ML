@@ -1,0 +1,134 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v2.0.0)"
+        required: true
+        default: "v2.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: Release Quality & Test Gate
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements-dev.txt
+      - run: pip check
+      - name: Verify no committed pickle binaries
+        shell: pwsh
+        run: |
+          $pkls = git ls-files "*.pkl" "*.joblib"
+          if ($pkls) { throw "Untrusted pickle binaries committed: $pkls" }
+      - run: python -m ruff check aurora Core Data scripts aurora_cli.py aurora_ui.py config.py
+      - run: python -m mypy
+      - run: python -m pytest tests/ --cov=aurora --cov=Core --cov=Data --cov=aurora_cli --cov=aurora_ui --cov-fail-under=65
+
+  build-and-publish:
+    name: Build Windows Installer & Portable Release
+    needs: [verify]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install production & packaging dependencies
+        run: pip install -r requirements.txt pyinstaller==6.22.3
+
+      - name: Ensure Inno Setup 6 is available
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc -and -not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+          }
+
+      - name: Resolve release version
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $ver = $tag.TrimStart("v")
+          echo "tag=$tag" >> $env:GITHUB_OUTPUT
+          echo "version=$ver" >> $env:GITHUB_OUTPUT
+
+      - name: Build Windows bundle, portable ZIP & Inno Setup installer
+        shell: pwsh
+        run: |
+          .\build_aurora.ps1 -Version "${{ steps.meta.outputs.version }}"
+          $setupExe = "dist\Aurora-Setup-${{ steps.meta.outputs.version }}.exe"
+          $portableZip = "dist\Aurora-${{ steps.meta.outputs.version }}-win64-portable.zip"
+          if (-not (Test-Path $setupExe)) { throw "Missing installer: $setupExe" }
+          if (-not (Test-Path $portableZip)) { throw "Missing portable archive: $portableZip" }
+
+      - name: Smoke test built CLI
+        shell: pwsh
+        run: |
+          .\dist\Aurora\aurora-cli.exe --help
+          if ($LASTEXITCODE -ne 0) { throw "aurora-cli.exe --help failed" }
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $files = @(
+            "dist\Aurora-Setup-$ver.exe",
+            "dist\Aurora-$ver-win64-portable.zip"
+          )
+          $lines = foreach ($f in $files) {
+            $h = (Get-FileHash -Path $f -Algorithm SHA256).Hash.ToLowerInvariant()
+            $name = Split-Path -Leaf $f
+            "$h  $name"
+          }
+          $lines | Set-Content -Path "dist\SHA256SUMS.txt" -Encoding ASCII
+          Get-Content "dist\SHA256SUMS.txt"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: "Aurora Defender ${{ steps.meta.outputs.tag }}"
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          body: |
+            ## Aurora Defender ${{ steps.meta.outputs.tag }} — Windows 10/11 (x64)
+
+            Self-contained, local-first, workload-aware Windows endpoint defense & autonomous response platform with an on-demand GPU-only **Aurora-4B** conversational assistant.
+
+            ### Independent Download & Install (No Python Required)
+            1. **Windows Installer (Recommended):** Download and run `Aurora-Setup-${{ steps.meta.outputs.version }}.exe`.
+            2. **One-Line PowerShell Installer (SHA-256 Verified):**
+               ```powershell
+               irm https://raw.githubusercontent.com/Fally00/Aurora-ML/main/installer/get-aurora.ps1 | iex
+               ```
+            3. **Portable ZIP:** Download `Aurora-${{ steps.meta.outputs.version }}-win64-portable.zip`, extract, and launch `Aurora.exe` (or run `.\install_aurora.ps1`).
+
+            ### Optional Local GPU Assistant (Aurora-4B or Any GGUF)
+            Aurora starts in safe **`OBSERVE`** mode with **`0 MB` GPU VRAM** used on standby. To enable local GPU chat (NVIDIA GPU with `>= 3 GB` free VRAM):
+            - Open **Models & Health -> Local GPU LLM Runtime** inside Aurora, or run:
+              ```powershell
+              aurora-cli llm install --server <llama-server-cuda.zip> --model <Aurora-4B-Defender-Q4_K_M.gguf-or-any-GGUF>
+              ```
+            - Or train your own Aurora-4B weights in 1 click using [`scripts/Aurora_4B_Colab.ipynb`](https://github.com/Fally00/Aurora-ML/blob/main/scripts/Aurora_4B_Colab.ipynb).
+
+            ### Integrity Verification
+            Verify downloads against `SHA256SUMS.txt`:
+            ```powershell
+            Get-FileHash .\Aurora-Setup-${{ steps.meta.outputs.version }}.exe -Algorithm SHA256
+            ```
+          files: |
+            dist/Aurora-Setup-${{ steps.meta.outputs.version }}.exe
+            dist/Aurora-${{ steps.meta.outputs.version }}-win64-portable.zip
+            dist/SHA256SUMS.txt

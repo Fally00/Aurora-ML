@@ -6,10 +6,11 @@
 
 **Local-First, Workload-Aware Windows Endpoint Defense & Autonomous Response Platform**
 
+[![Release](https://img.shields.io/github/v/release/Fally00/Aurora-ML?style=flat-square&label=Release&color=0ea5e9)](https://github.com/Fally00/Aurora-ML/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/Fally00/Aurora-ML/ci.yml?branch=main&style=flat-square&label=CI&logo=githubactions&logoColor=white)](https://github.com/Fally00/Aurora-ML/actions/workflows/ci.yml)
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0ea5e9?style=flat-square&logo=windows&logoColor=white)
 ![Python](https://img.shields.io/badge/Python-3.12-1e293b?style=flat-square&logo=python&logoColor=38bdf8)
-![Tests](https://img.shields.io/badge/Tests-209%20Passed-10b981?style=flat-square)
+![Tests](https://img.shields.io/badge/Tests-210%20Passed-10b981?style=flat-square)
 ![Default Mode](https://img.shields.io/badge/Default%20Posture-OBSERVE%20(Safe)-0f172a?style=flat-square)
 ![ML Runtime](https://img.shields.io/badge/ML%20Runtime-Pure%20NumPy%20%7C%20Zero%20Pickle-6366f1?style=flat-square)
 
@@ -162,7 +163,20 @@ Models/PROVENANCE.md   Audit record of removed legacy .pkl files & current JSON+
 
 ## Quick Start
 
-### Prerequisites & Dependency Separation
+### Download & Install on Windows (No Python Required)
+
+Anyone on **Windows 10 / 11 (64-bit)** can install and run Aurora independently from [GitHub Releases](https://github.com/Fally00/Aurora-ML/releases/latest):
+
+1. **Windows Installer (Recommended):** Download and run **`Aurora-Setup-2.0.0.exe`** from the [latest release](https://github.com/Fally00/Aurora-ML/releases/latest) (creates Start Menu shortcuts, adds `aurora-cli` to `PATH`, optional tray autostart, and standard Windows uninstaller).
+2. **One-Line PowerShell Installer (SHA-256 Verified):**
+   ```powershell
+   irm https://raw.githubusercontent.com/Fally00/Aurora-ML/main/installer/get-aurora.ps1 | iex
+   ```
+3. **Portable ZIP:** Download **`Aurora-2.0.0-win64-portable.zip`**, verify against `SHA256SUMS.txt`, extract anywhere, and run `Aurora.exe` (or `.\install_aurora.ps1`).
+
+> Aurora always launches in safe **`OBSERVE`** mode with **`0 MB` GPU VRAM** used until you open **Aurora-4B Chat**.
+
+### Run from Source (Developers)
 
 - **OS:** Windows 10 / 11 (64-bit) for native filesystem, NVML, WMI, Event Log, Win32 tray, and firewall capabilities. Portable unit tests also run on Linux CI.
 - **Python:** 3.12 (64-bit).
@@ -236,7 +250,8 @@ Aurora embeds a **GPU-only, zero-standby-VRAM** conversational defense advisor (
 
 - **True `0 MB` VRAM Unload:** `llama-server.exe` runs as a single serialized child process attached to a **Win32 Job Object (`KILL_ON_JOB_CLOSE`)** with `--n-gpu-layers 999 --parallel 1 --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 --reasoning off`. Clicking **Release VRAM**, switching away from chat, entering a `gaming` workload, or hitting the idle timeout terminates the worker in `< 1s` so Windows + GPU drivers reclaim 100% of VRAM and RAM.
 - **Hardware & Workload Barriers:** Requires a dedicated NVIDIA GPU with `>= 3000 MB` free VRAM and blocks GPU loading during `gaming`. Otherwise seamlessly answers in grounded zero-weight mode over live SQLite telemetry and incidents.
-- **Hybrid Grounded + General Mode:** Live questions about *this PC* stay strictly grounded inside sanitized `<UNTRUSTED_TELEMETRY>` delimiters (neutralizing prompt-injection breakouts), while general Windows, security, networking, and systems questions are answered naturally.
+- **Smart General-vs-Host Prompt Routing (`4096` ctx / `512` reply tokens):** General questions (everyday chat, coding, writing, math, science, general tech) run with a clean general assistant prompt (`GENERAL_SYSTEM_PROMPT`) for natural, fast answers with zero telemetry reflex. Live questions about *this PC*, processes, alerts, incidents, or security automatically attach strictly budgeted, sanitized `<UNTRUSTED_TELEMETRY>` JSON with automatic compact retry on overflow.
+- **Works With Aurora-4B or Any Compatible GGUF:** Verified with custom `Aurora-4B-Defender-Q4_K_M.gguf` as well as any `llama.cpp`-compatible instruct `.gguf` (e.g., `Qwen3-4B/8B`, `Qwen2.5-3B/7B`, `Llama-3.1/3.2`, `Gemma-3-4B`, `Phi-4-mini`).
 - **Propose-Only Boundary:** The assistant has zero shell or filesystem access. Containment suggestions emit structured `PROPOSAL:` JSON validated deterministically by `SafetyPolicy` and held for explicit operator `/approve <id>`.
 
 ```powershell
@@ -289,7 +304,7 @@ Evaluated under strict leakage-free group splits (`Data/datasets/preprocessing_m
 | Workload Engine + Probationary Guard + Persistent Drift Freeze | Yes | Drift freeze across restarts, rollback | Live benchmark ticks | Labeled 5-workload recordings |
 | Local Pure-NumPy ML + SHA-256 Registry + Purged Splits | Yes | Tamper/pickle rejection, rollback | `0.26 ms` mean inference | Multi-day host calibration |
 | Priority-Fair DefenseEngine (SQLite Alert Spillover + Anti-Starvation) | Yes | Spillover fairness, stuck-worker timeout | SQLite persistence + IPC | Adversarial red-team VM |
-| Response Engine + HMAC Vault + Fail-Closed Identity + Serialized Panic | Yes | Adversarial suite (`209 passed`) | Live quarantine vault + Win32 ACLs | Elevated live `netsh` + VM red-team |
+| Response Engine + HMAC Vault + Fail-Closed Identity + Serialized Panic | Yes | Adversarial suite (`210 passed`) | Live quarantine vault + Win32 ACLs | Elevated live `netsh` + VM red-team |
 | Desktop GUI, Win32 Tray, Loopback IPC (Admin takeover + async LLM verify), Textual TUI, `--onedir` Bundle | Yes | IPC auth, slim CLI, CI Windows & Linux | `dist\Aurora\Aurora.exe` + `aurora-cli.exe` | Code-signed release distribution |
 | Aurora-4B GPU Assistant & QLoRA/Colab Pipeline | Yes | SafetyPolicy dataset gate, single-spawn lock, Win32 Job Object | Live `Aurora-4B-Defender-Q4_K_M.gguf` on RTX 5050 (`2.7 GB` VRAM, `~1.9s` replies, `0 MB` unload) | Extended multi-hour chat soak |
 

@@ -1,4 +1,8 @@
-﻿$ErrorActionPreference = "Stop"
+﻿param(
+    [string]$Version = "2.0.0"
+)
+
+$ErrorActionPreference = "Stop"
 
 if ([System.Environment]::OSVersion.Platform -ne [System.PlatformID]::Win32NT) {
     throw "Build Aurora on Windows with a Windows Python environment."
@@ -27,21 +31,33 @@ if ($LASTEXITCODE -ne 0) {
     throw "PyInstaller failed with exit code $LASTEXITCODE."
 }
 
+# Include helper install/uninstall scripts in the portable bundle
+Copy-Item (Join-Path $PSScriptRoot "installer\install_aurora.ps1") (Join-Path $PSScriptRoot "dist\Aurora\install_aurora.ps1") -Force
+Copy-Item (Join-Path $PSScriptRoot "installer\uninstall_aurora.ps1") (Join-Path $PSScriptRoot "dist\Aurora\uninstall_aurora.ps1") -Force
+
+# 3. Package portable Windows x64 ZIP for independent download without installer
+$portableZip = Join-Path $PSScriptRoot "dist\Aurora-$Version-win64-portable.zip"
+if (Test-Path $portableZip) {
+    Remove-Item -Force $portableZip
+}
+Compress-Archive -Path (Join-Path $PSScriptRoot "dist\Aurora\*") -DestinationPath $portableZip -CompressionLevel Optimal
+
 Write-Host "Built fast --onedir bundle:"
 Write-Host "  Desktop / Tray App : dist\Aurora\Aurora.exe"
 Write-Host "  Console CLI Helper : dist\Aurora\aurora-cli.exe"
+Write-Host "  Portable Archive   : dist\Aurora-$Version-win64-portable.zip"
 
-# 3. Compile Inno Setup single-file Windows installer if ISCC.exe is installed
+# 4. Compile Inno Setup single-file Windows installer if ISCC.exe is installed
 $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
 if (-not $iscc -and (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
     $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
 }
 if ($iscc) {
-    & $iscc (Join-Path $PSScriptRoot "installer\Aurora.iss")
+    & $iscc "/DMyAppVersion=$Version" (Join-Path $PSScriptRoot "installer\Aurora.iss")
     if ($LASTEXITCODE -ne 0) {
         throw "Inno Setup compilation failed with exit code $LASTEXITCODE."
     }
-    Write-Host "Built Windows installer: dist\Aurora-Setup-2.0.0.exe"
+    Write-Host "  Windows Installer  : dist\Aurora-Setup-$Version.exe"
 } else {
-    Write-Host "Inno Setup (ISCC.exe) not found — install directly with: .\installer\install_aurora.ps1"
+    Write-Host "Inno Setup (ISCC.exe) not found — install locally with: .\installer\install_aurora.ps1"
 }
