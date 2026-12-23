@@ -22,7 +22,7 @@ from aurora.assistant.context import SafeContextBuilder, sanitize_untrusted_text
 from aurora.assistant.installer import LLMInstaller, LLMIntegrityError
 from aurora.assistant.policy import AssistantGovernor, AssistantPolicy
 from aurora.assistant.service import AssistantService
-from aurora.assistant.worker import LlamaWorkerManager, _Win32JobObject
+from aurora.assistant.worker import LLMContextOverflowError, LlamaWorkerManager, _Win32JobObject
 from aurora.detect.signals import DetectionSignal
 from aurora.incidents import IncidentManager
 from aurora.response.actions import ActionExecutor, QuarantineVault
@@ -393,3 +393,102 @@ class TestProposalSafetyAndUiCliIntegration:
         assert worker.unload(reason="user_release") is True
         tel_after = worker.telemetry()
         assert tel_after.running is False and tel_after.vram_used_mb == 0.0
+
+    def test_context_block_enforces_char_budget_and_recovers_on_overflow(self, tmp_path: Path) -> None:
+        import io
+        import urllib.error
+
+        db = MetricsDB(str(tmp_path / "big_ctx.db"))
+        try:
+            db.insert(SystemSnapshotV2(cpu_pct=18.5, ram_pct=62.0, disk_pct=44.0, workload_tag="browsing"))
+            mgr = IncidentManager(db)
+            for idx in range(12):
+                mgr.ingest_signals([
+                    DetectionSignal(
+                        source="file_monitor",
+                        rule_id=f"rule_{idx}",
+                        title=f"Verbose security incident number {idx} " + ("detail " * 15),
+                        description="Long explanation " * 25,
+                        severity="warning",
+                        confidence=0.75,
+                        workload="browsing",
+                        file_path=rf"C:\Users\dev\Temp\sample_{idx}_" + ("x" * 60) + ".exe",
+                    )
+                ])
+                db.record_alert(
+                    Alert(
+                        module="module_b",
+                        severity="warning",
+                        title=f"Watched file alert {idx}",
+                        signals={"path": rf"C:\Users\dev\Documents\file_{idx}.docx"},
+                    )
+                )
+
+            cb = SafeContextBuilder(db)
+            block = cb.render_prompt_block(max_chars=2400)
+            assert block.count("<UNTRUSTED_TELEMETRY>") == 1
+            assert block.count("</UNTRUSTED_TELEMETRY>") == 1
+            inner = block.split("\n", 1)[1].rsplit("\n", 1)[0]
+            assert len(inner) <= 2400
+            parsed = json.loads(inner)
+            assert "incident_summary" in parsed
+
+            # Verify HTTP 400 exceed_context_size_error maps to LLMContextOverflowError
+            installer = _install_fake_llm(tmp_path)
+            worker = LlamaWorkerManager(
+                installer=installer,
+                vram_free_provider=lambda: 6200.0,
+                popen_factory=lambda cmd, **_kw: _FakeWorkerProc(cmd),
+                health_probe=lambda _u, _k: True,
+            )
+            assert worker.ensure_loaded(workload="browsing").allowed is True
+            err_body = json.dumps({
+                "error": {
+                    "code": 400,
+                    "message": "request (4754 tokens) exceeds the available context size (3072 tokens)",
+                    "type": "exceed_context_size_error",
+                }
+            }).encode("utf-8")
+            http_400 = urllib.error.HTTPError(
+                url="http://127.0.0.1:1/v1/chat/completions",
+                code=400,
+                msg="Bad Request",
+                hdrs=None,  # type: ignore[arg-type]
+                fp=io.BytesIO(err_body),
+            )
+            with patch("urllib.request.urlopen", side_effect=http_400):
+                with pytest.raises(LLMContextOverflowError, match="exceeds the available context size"):
+                    worker.complete([{"role": "user", "content": "hi"}])
+
+            # Verify AssistantService auto-retries with compact telemetry and returns GPU reply
+            calls: list[list[dict[str, str]]] = []
+
+            def flaky_complete(msgs: list[dict[str, str]], **_kw: object) -> str:
+                calls.append(msgs)
+                if len(calls) == 1:
+                    raise LLMContextOverflowError("request exceeds context size")
+                return "You have active incidents to review."
+
+            svc = AssistantService(db, worker=worker)
+            with patch.object(worker, "complete", side_effect=flaky_complete):
+                reply = svc.ask("Summarize my active incidents and alerts right now.")
+            assert reply.backend == "gpu"
+            assert "active incidents" in reply.text
+            assert len(calls) == 2
+            assert len(calls[1][0]["content"]) < len(calls[0][0]["content"])
+
+            # Verify general questions omit <UNTRUSTED_TELEMETRY> while host questions include it
+            seen_sys: list[str] = []
+
+            def capture_complete(msgs: list[dict[str, str]], **_kw: object) -> str:
+                seen_sys.append(msgs[0]["content"])
+                return "ok"
+
+            with patch.object(worker, "complete", side_effect=capture_complete):
+                svc.ask("Write a 2-sentence bio for a computer science student.")
+                svc.ask("What is using the most CPU on my PC right now?")
+            assert "<UNTRUSTED_TELEMETRY>" not in seen_sys[0]
+            assert "<UNTRUSTED_TELEMETRY>" in seen_sys[1]
+            worker.unload()
+        finally:
+            db.close_all()

@@ -464,7 +464,7 @@
           <div class="chat-log" id="chat-log"></div>
 
           <form class="chat-form" id="chat-form">
-            <input class="input" id="chat-input" placeholder="Message Aurora-4B — ask about this PC, active processes, incidents, or Windows security..." autocomplete="off" />
+            <input class="input" id="chat-input" placeholder="Ask Aurora-4B anything — coding, everyday questions, or live PC status..." autocomplete="off" />
             <button class="btn primary" type="submit" id="chat-send">Send</button>
           </form>
         </div>
@@ -579,24 +579,24 @@ function renderChatEmptyState() {
   const log = document.getElementById("chat-log");
   log.innerHTML = `<div class="chat-empty" id="chat-empty">
     <img src="/assets/logo.png" alt="Aurora" />
-    <h2>Aurora-4B Security Advisor</h2>
-    <p>Local GPU-accelerated analysis grounded in live endpoint telemetry. Model weights load on demand and release VRAM when idle or closed.</p>
+    <h2>Aurora-4B</h2>
+    <p>Your private local AI running on GPU. Ask anything — coding, explanations, everyday questions, or live diagnostics and security checks on this PC.</p>
     <div class="starter-grid">
-      <div class="starter-card" onclick="sendQuick('Give me a concise summary of my system status and resource usage right now.')">
-        <strong>System &amp; Resource Summary</strong>
-        <span>CPU, RAM, GPU, VRAM, and active workload breakdown</span>
+      <div class="starter-card" onclick="sendQuick('Explain how HTTPS encryption works in simple terms.')">
+        <strong>Ask Anything</strong>
+        <span>General knowledge, explanations, writing, and everyday help</span>
       </div>
-      <div class="starter-card" onclick="sendQuick('Which processes are using the most CPU, RAM, and GPU right now?')">
-        <strong>Top Processes &amp; Usage</strong>
-        <span>Attribute live load across running Windows processes</span>
+      <div class="starter-card" onclick="sendQuick('Write a clean Python script to find the 10 largest files in a folder.')">
+        <strong>Code &amp; Technical Help</strong>
+        <span>Python, scripting, debugging, networking, and Windows tips</span>
+      </div>
+      <div class="starter-card" onclick="sendQuick('How is my PC doing right now? Summarize CPU, RAM, GPU, and top processes.')">
+        <strong>Live PC Diagnostics</strong>
+        <span>Real-time CPU, RAM, GPU, VRAM, and process attribution</span>
       </div>
       <div class="starter-card" onclick="sendQuick('Are there any active security incidents or recent alerts I should review?')">
-        <strong>Review Incidents &amp; Alerts</strong>
-        <span>Correlated findings, file changes, and recommendations</span>
-      </div>
-      <div class="starter-card" onclick="sendQuick('Explain what lsass.exe does and why Aurora protects it from containment.')">
-        <strong>Windows Security Reference</strong>
-        <span>Ask about system processes, protocols, or defense concepts</span>
+        <strong>Incidents &amp; Security</strong>
+        <span>Correlated findings, file changes, and reversible actions</span>
       </div>
     </div>
   </div>`;
@@ -793,7 +793,10 @@ document.getElementById("chat-form").addEventListener("submit", async (e) => {
 });
 
 document.getElementById("chat-release-btn").addEventListener("click", () => releaseVram(false));
-document.getElementById("chat-clear-btn").addEventListener("click", () => renderChatEmptyState());
+document.getElementById("chat-clear-btn").addEventListener("click", async () => {
+  renderChatEmptyState();
+  try { await apiPost("/api/assistant/clear"); } catch (_) {}
+});
 
 async function triggerLlmInstall() {
   try {

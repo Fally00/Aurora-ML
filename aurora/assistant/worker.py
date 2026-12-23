@@ -29,6 +29,10 @@ _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL | re.IGNORECASE
 _ORPHAN_THINK_RE = re.compile(r"</?think>\s*", re.IGNORECASE)
 
 
+class LLMContextOverflowError(RuntimeError):
+    """Raised when llama-server rejects a prompt for exceeding its n_ctx window."""
+
+
 def _clean_llm_reply(text: str) -> str:
     """Strip Qwen3 reasoning tags or stray leading chat-template artifacts."""
     cleaned = _THINK_BLOCK_RE.sub("", text)
@@ -502,8 +506,31 @@ class LlamaWorkerManager:
                 "Authorization": f"Bearer {token}",
             },
         )
-        with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:  # noqa: S310 - 127.0.0.1 loopback only
-            body = json.loads(resp.read().decode("utf-8"))
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:  # noqa: S310 - 127.0.0.1 loopback only
+                body = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            raw_err = ""
+            try:
+                raw_err = exc.read().decode("utf-8", errors="replace").strip()
+            except Exception:
+                raw_err = ""
+            err_type = ""
+            err_msg = raw_err[:320] or str(exc)
+            try:
+                parsed = json.loads(raw_err)
+                err_obj = parsed.get("error") if isinstance(parsed, dict) else None
+                if isinstance(err_obj, dict):
+                    err_type = str(err_obj.get("type") or "")
+                    err_msg = str(err_obj.get("message") or err_msg)
+            except ValueError:
+                pass
+            if exc.code == 400 and (
+                err_type == "exceed_context_size_error"
+                or "exceeds the available context size" in err_msg.lower()
+            ):
+                raise LLMContextOverflowError(err_msg) from exc
+            raise RuntimeError(f"HTTP {exc.code}: {err_msg}") from exc
         choices = body.get("choices") or []
         if not choices:
             raise RuntimeError("Empty completion from local LLM worker")

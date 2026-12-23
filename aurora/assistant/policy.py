@@ -23,8 +23,8 @@ class AssistantPolicy:
     min_free_vram_mb: float = 3000.0
     blocked_workloads: tuple[str, ...] = ("gaming",)
     idle_unload_seconds: int = 300
-    max_context_tokens: int = 3072
-    max_response_tokens: int = 384
+    max_context_tokens: int = 4096
+    max_response_tokens: int = 512
     aurora_rss_budget_mb: float = AURORA_RSS_BUDGET_MB
     model_filename: str = "Aurora-4B-Defender-Q4_K_M.gguf"
     allow_action_proposals: bool = True
@@ -55,8 +55,8 @@ class AssistantPolicy:
                 min_free_vram_mb=max(512.0, float(raw.get("min_free_vram_mb", 3000.0))),
                 blocked_workloads=blocked,
                 idle_unload_seconds=max(0, int(raw.get("idle_unload_seconds", 300))),
-                max_context_tokens=min(8192, max(512, int(raw.get("max_context_tokens", 3072)))),
-                max_response_tokens=min(1024, max(64, int(raw.get("max_response_tokens", 384)))),
+                max_context_tokens=min(8192, max(512, int(raw.get("max_context_tokens", 4096)))),
+                max_response_tokens=min(1024, max(64, int(raw.get("max_response_tokens", 512)))),
                 aurora_rss_budget_mb=max(100.0, float(raw.get("aurora_rss_budget_mb", AURORA_RSS_BUDGET_MB))),
                 model_filename=str(raw.get("model_filename", "Aurora-4B-Defender-Q4_K_M.gguf")),
                 allow_action_proposals=bool(raw.get("allow_action_proposals", True)),

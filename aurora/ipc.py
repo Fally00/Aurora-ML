@@ -742,6 +742,14 @@ class AuroraIPCServer:
                         self._send_json({"ok": True})
                         return
 
+                    if path == "/api/assistant/clear":
+                        with ipc._assistant_lock:
+                            asst = ipc._assistant
+                        if asst is not None:
+                            asst.clear_history()
+                        self._send_json({"ok": True})
+                        return
+
                     if path == "/api/assistant/close":
                         with ipc._assistant_lock:
                             asst = ipc._assistant

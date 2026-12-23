@@ -46,8 +46,9 @@ class GroundedAssistant:
         if tokens and tokens <= {"hi", "hello", "hey", "yo", "sup", "hola", "greetings", "morning", "evening", "thanks", "thank", "you", "ok", "okay"}:
             note = f" ({governor_reason})" if governor_reason else ""
             text = (
-                f"Hello — Aurora is currently answering in lightweight grounded mode{note}. "
-                "Ask about live CPU/RAM/GPU usage, running processes, alerts, incidents, or release VRAM from other apps to load Aurora-4B on GPU."
+                f"Hey! Aurora-4B is currently paused on GPU{note}, so I'm replying in lightweight mode. "
+                "I can still check your live CPU/RAM/GPU usage, running processes, alerts, or incidents right now — "
+                "or once GPU VRAM is available, I'll switch back to full conversational AI."
             )
             return AssistantReply(
                 text=text,

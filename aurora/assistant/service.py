@@ -9,11 +9,16 @@ import time
 from typing import Any, Optional
 
 from Data.storage import MetricsDB
-from aurora.assistant.context import SYSTEM_PROMPT, SafeContextBuilder
+from aurora.assistant.context import (
+    GENERAL_SYSTEM_PROMPT,
+    SYSTEM_PROMPT,
+    SafeContextBuilder,
+    needs_host_telemetry,
+)
 from aurora.assistant.grounded import AssistantReply, GroundedAssistant
 from aurora.assistant.installer import LLMInstaller
 from aurora.assistant.policy import ActionProposal, AssistantPolicy, GovernorDecision
-from aurora.assistant.worker import LlamaWorkerManager, WorkerTelemetry
+from aurora.assistant.worker import LLMContextOverflowError, LlamaWorkerManager, WorkerTelemetry
 from aurora.incidents import IncidentManager
 from aurora.response.actions import ActionRecord
 from aurora.response.engine import ResponseEngine
@@ -84,6 +89,40 @@ class AssistantService:
         self._history.clear()
         return self.worker.unload(reason="session_closed")
 
+    def clear_history(self) -> None:
+        """Reset conversation history without unloading the GPU worker."""
+        self._history.clear()
+        self._last_proposals.clear()
+
+    def _prompt_char_budgets(self) -> tuple[int, int]:
+        """Compute conservative character budgets for telemetry context and chat history."""
+        available_tokens = max(
+            512,
+            int(self.policy.max_context_tokens) - int(self.policy.max_response_tokens) - 256,
+        )
+        # Conservative ~2.8 chars/token accounts for JSON punctuation and Windows paths.
+        total_prompt_chars = int(available_tokens * 2.8)
+        sys_overhead = len(SYSTEM_PROMPT) + 128
+        remaining = max(600, total_prompt_chars - sys_overhead)
+        ctx_chars = min(4200, max(900, int(remaining * 0.55)))
+        hist_chars = max(400, remaining - ctx_chars)
+        return ctx_chars, hist_chars
+
+    def _bounded_history(self, *, max_chars: int, max_messages: int = 10) -> list[dict[str, str]]:
+        """Keep the most recent conversation turns that fit within max_chars."""
+        selected: list[dict[str, str]] = []
+        used = 0
+        for msg in reversed(self._history[-max_messages:]):
+            cost = len(msg.get("content", "")) + 24
+            if selected and used + cost > max_chars:
+                break
+            if cost > max_chars and not selected:
+                continue
+            selected.append(msg)
+            used += cost
+        selected.reverse()
+        return selected
+
     def ask(self, question: str) -> AssistantReply:
         """Answer a question via GPU LLM (when barriers allow) or zero-weight grounded fallback."""
         t0 = time.perf_counter()
@@ -97,13 +136,44 @@ class AssistantService:
             self._last_proposals = list(reply.proposals)
             return reply
 
+        include_telemetry = needs_host_telemetry(question)
+        ctx_chars, hist_chars = self._prompt_char_budgets()
+        q_cost = len(question) + 32
+        if include_telemetry:
+            sys_content = SYSTEM_PROMPT + "\n\n" + self.context.render_prompt_block(max_chars=ctx_chars)
+            hist_budget = max(0, hist_chars - q_cost)
+        else:
+            sys_content = GENERAL_SYSTEM_PROMPT
+            hist_budget = max(0, (ctx_chars + hist_chars) - q_cost)
+        history_slice = self._bounded_history(max_chars=hist_budget) if hist_budget > 0 else []
+
         messages: list[dict[str, str]] = [
-            {"role": "system", "content": SYSTEM_PROMPT + "\n\n" + self.context.render_prompt_block()},
-            *self._history[-10:],
+            {"role": "system", "content": sys_content},
+            *history_slice,
             {"role": "user", "content": question},
         ]
         try:
             raw_text = self.worker.complete(messages)
+        except LLMContextOverflowError as exc:
+            LOGGER.info("Prompt exceeded LLM context (%s); retrying with compact context", exc)
+            retry_sys = (
+                SYSTEM_PROMPT + "\n\n" + self.context.render_prompt_block(max_chars=1000, compact=True)
+                if include_telemetry
+                else GENERAL_SYSTEM_PROMPT
+            )
+            compact_messages: list[dict[str, str]] = [
+                {"role": "system", "content": retry_sys},
+                *self._bounded_history(max_chars=400, max_messages=2),
+                {"role": "user", "content": question},
+            ]
+            try:
+                raw_text = self.worker.complete(compact_messages)
+            except Exception as retry_exc:
+                LOGGER.warning("Compact GPU LLM retry failed; falling back to grounded assistant: %s", retry_exc)
+                reply = self.grounded.answer(question, governor_reason=f"LLM error fallback: {retry_exc}")
+                reply.proposals = self._register_proposals(reply.proposals)
+                self._last_proposals = list(reply.proposals)
+                return reply
         except Exception as exc:
             LOGGER.warning("Local GPU LLM request failed; falling back to grounded assistant: %s", exc)
             reply = self.grounded.answer(question, governor_reason=f"LLM error fallback: {exc}")
