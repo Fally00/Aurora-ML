@@ -167,12 +167,12 @@ Models/PROVENANCE.md   Audit record of removed legacy .pkl files & current JSON+
 
 Anyone on **Windows 10 / 11 (64-bit)** can install and run Aurora independently from [GitHub Releases](https://github.com/Fally00/Aurora-ML/releases/latest):
 
-1. **Windows Installer (Recommended):** Download and run **`Aurora-Setup-2.0.0.exe`** from the [latest release](https://github.com/Fally00/Aurora-ML/releases/latest) (creates Start Menu shortcuts, adds `aurora-cli` to `PATH`, optional tray autostart, and standard Windows uninstaller).
+1. **Windows Installer (Recommended):** Download and run **`Aurora-Setup-2.0.1.exe`** from the [latest release](https://github.com/Fally00/Aurora-ML/releases/latest) (creates Start Menu shortcuts, adds `aurora-cli` to `PATH`, optional tray autostart, and standard Windows uninstaller).
 2. **One-Line PowerShell Installer (SHA-256 Verified):**
    ```powershell
    irm https://raw.githubusercontent.com/Fally00/Aurora-ML/main/installer/get-aurora.ps1 | iex
    ```
-3. **Portable ZIP:** Download **`Aurora-2.0.0-win64-portable.zip`**, verify against `SHA256SUMS.txt`, extract anywhere, and run `Aurora.exe` (or `.\install_aurora.ps1`).
+3. **Portable ZIP:** Download **`Aurora-2.0.1-win64-portable.zip`**, verify against `SHA256SUMS.txt`, extract anywhere, and run `Aurora.exe` (or `.\install_aurora.ps1`).
 
 > Aurora always launches in safe **`OBSERVE`** mode with **`0 MB` GPU VRAM** used until you open **Aurora-4B Chat**.
 
@@ -255,15 +255,20 @@ Aurora embeds a **GPU-only, zero-standby-VRAM** conversational defense advisor (
 - **Propose-Only Boundary:** The assistant has zero shell or filesystem access. Containment suggestions emit structured `PROPOSAL:` JSON validated deterministically by `SafetyPolicy` and held for explicit operator `/approve <id>`.
 
 ```powershell
+# 1-command install of pinned Vulkan llama-server.exe + Aurora-4B-Defender-Q4_K_M.gguf (SHA-256 verified)
+aurora-cli llm install
+
 # Standalone Assistant console (loads GPU worker on open, unloads to 0 MB VRAM on /exit)
 .\.venv\Scripts\python.exe -m aurora chat
 .\.venv\Scripts\python.exe -m aurora chat --ask "Are there any active incidents?"
 
-# Install, inspect, or SHA-256 verify the external CUDA llama-server.exe + GGUF model
+# Inspect, verify, or install a different custom GGUF model
 .\.venv\Scripts\python.exe -m aurora llm status
-.\.venv\Scripts\python.exe -m aurora llm install --server <path-or-url-to-llama-server-cuda.zip> --model <path-to-Aurora-4B-Defender-Q4_K_M.gguf> --model-name Aurora-4B-Defender-Q4_K_M.gguf --model-sha256 <sha256>
 .\.venv\Scripts\python.exe -m aurora llm verify
+.\.venv\Scripts\python.exe -m aurora llm install --model <path-or-https-url-to-any.gguf> --model-name <Model.gguf>
 ```
+
+**Pre-trained Weights on Hugging Face:** [`Fally00/Aurora-4B-Defender-GGUF`](https://huggingface.co/Fally00/Aurora-4B-Defender-GGUF) (`Aurora-4B-Defender-Q4_K_M.gguf`, 2.33 GB, Apache-2.0, pinned SHA-256 `40407f1f8334f55018120056639d91edc38fd5468c32c65fe9bcb0d34510bce3`). Or install with one click inside the Desktop App under **Models & Health → Local GPU LLM Runtime**.
 
 ### Training Custom Aurora-4B Weights
 

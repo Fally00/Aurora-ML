@@ -18,13 +18,17 @@ from config import LLM_DIR
 
 LOGGER = logging.getLogger(__name__)
 
-# Custom fine-tuned Aurora-4B GGUF filename (~2.6 GB weights, ~3.3 GB total VRAM on RTX 5050).
+# Custom fine-tuned Aurora-4B GGUF hosted on Hugging Face (~2.33 GB weights, ~2.6-2.7 GB VRAM on RTX 5050).
 AURORA_4B_MODEL_NAME = "Aurora-4B-Defender-Q4_K_M.gguf"
-# Stock downloadable fallback GGUF (Qwen2.5-3B-Instruct Q4_K_M) when no custom Aurora-4B GGUF is provided.
-DEFAULT_MODEL_NAME = "Qwen2.5-3B-Instruct-Q4_K_M.gguf"
+DEFAULT_MODEL_NAME = AURORA_4B_MODEL_NAME
 DEFAULT_MODEL_URL = (
-    "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/"
-    "qwen2.5-3b-instruct-q4_k_m.gguf"
+    "https://huggingface.co/Fally00/Aurora-4B-Defender-GGUF/resolve/main/"
+    "Aurora-4B-Defender-Q4_K_M.gguf"
+)
+DEFAULT_MODEL_SHA256 = "40407f1f8334f55018120056639d91edc38fd5468c32c65fe9bcb0d34510bce3"
+DEFAULT_SERVER_URL = (
+    "https://github.com/ggml-org/llama.cpp/releases/download/b13661/"
+    "llama-b13661-bin-win-vulkan-x64.zip"
 )
 DEFAULT_SERVER_BINARY = "llama-server.exe"
 
@@ -159,7 +163,7 @@ class LLMInstaller:
     def install(
         self,
         *,
-        server_source: str,
+        server_source: str = DEFAULT_SERVER_URL,
         model_source: str = DEFAULT_MODEL_URL,
         model_filename: str = DEFAULT_MODEL_NAME,
         expected_server_sha256: Optional[str] = None,
@@ -170,6 +174,8 @@ class LLMInstaller:
         self.llm_dir.mkdir(parents=True, exist_ok=True)
         bin_dest = self.llm_dir / DEFAULT_SERVER_BINARY
         model_dest = self.llm_dir / Path(model_filename).name
+        if expected_model_sha256 is None and model_source == DEFAULT_MODEL_URL:
+            expected_model_sha256 = DEFAULT_MODEL_SHA256
 
         # 1. Acquire llama-server.exe (direct file, local zip, or HTTPS zip/exe)
         if server_source.startswith("https://"):

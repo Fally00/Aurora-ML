@@ -2,6 +2,11 @@
 
 All notable changes to **Aurora-ML** are documented in this file.
 
+## [2.0.1] - 2026-12-23
+
+### Added
+- **1-Click Aurora-4B Installation (Hugging Face + SHA-256 Pinned):** Wired [`Fally00/Aurora-4B-Defender-GGUF`](https://huggingface.co/Fally00/Aurora-4B-Defender-GGUF) (`Aurora-4B-Defender-Q4_K_M.gguf`, pinned SHA-256 `40407f1f...`) and pinned Vulkan `llama-server.exe` (`llama.cpp b13661`) as the built-in default in `LLMInstaller`, `aurora-cli llm install`, and the Desktop GUI (**Models & Health -> 1-Click Install Aurora-4B**).
+
 ## [2.0.0] - 2026-12-23
 
 ### Highlights

@@ -40,7 +40,13 @@ from Data.collector_v2 import (
 )
 from Data.file_monitor import FileMonitor
 from Data.storage import MetricsDB, get_db
-from aurora.assistant.installer import DEFAULT_MODEL_NAME, DEFAULT_MODEL_URL, LLMInstaller, LLMIntegrityError
+from aurora.assistant.installer import (
+    DEFAULT_MODEL_NAME,
+    DEFAULT_MODEL_URL,
+    DEFAULT_SERVER_URL,
+    LLMInstaller,
+    LLMIntegrityError,
+)
 from aurora.assistant.policy import AssistantPolicy
 from aurora.assistant.service import AssistantService
 from aurora.engine import DefenseEngine
@@ -996,12 +1002,9 @@ def cmd_llm(args: argparse.Namespace) -> int:
             print(f"FAIL {exc}", file=sys.stderr)
             return 1
     if args.action == "install":
-        if not args.server:
-            print("Provide --server <path-or-https-url-to-llama-server.exe-or-zip>", file=sys.stderr)
-            return 2
         try:
             manifest = installer.install(
-                server_source=args.server,
+                server_source=args.server or DEFAULT_SERVER_URL,
                 model_source=args.model or DEFAULT_MODEL_URL,
                 model_filename=args.model_name or DEFAULT_MODEL_NAME,
                 expected_server_sha256=args.server_sha256,

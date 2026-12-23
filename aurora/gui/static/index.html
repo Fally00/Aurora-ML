@@ -798,6 +798,13 @@ document.getElementById("chat-clear-btn").addEventListener("click", async () => 
   try { await apiPost("/api/assistant/clear"); } catch (_) {}
 });
 
+async function triggerDefaultLlmInstall() {
+  try {
+    const r = await apiPost("/api/llm/install", {});
+    toast(r.message || "Downloading Aurora-4B in background...");
+  } catch (e) { toast(e.message); }
+}
+
 async function triggerLlmInstall() {
   try {
     const r = await apiPost("/api/llm/install", {
@@ -1131,13 +1138,21 @@ function renderLlmRuntimePanel(llm) {
     panel.innerHTML = `
       <div class="runtime-card">
         <div class="runtime-row">
-          <div style="font-weight:600;color:#f1f5f9;">Aurora-4B local runtime not installed</div>
-          <span class="sev warning">NOT INSTALLED</span>
+          <div>
+            <div style="font-weight:600;color:#f1f5f9;">Aurora-4B Local GPU Assistant</div>
+            <div style="font-size:12px;color:var(--muted);margin-top:2px;">Downloads pinned Vulkan llama-server + Aurora-4B-Defender-Q4_K_M.gguf (2.33 GB, SHA-256 verified)</div>
+          </div>
+          <span class="sev warning">${job.running ? "INSTALLING" : "NOT INSTALLED"}</span>
         </div>
-        <div style="font-size:12px;color:var(--muted);">Install via CLI or provide the runtime &amp; GGUF paths below:</div>
-        <div class="cmd-box">aurora llm install --server &lt;llama-server.zip&gt; --model &lt;Aurora-4B-Defender-Q4_K_M.gguf&gt;</div>
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:4px;">
+          <button class="btn primary" onclick="triggerDefaultLlmInstall()" ${job.running ? "disabled" : ""}>${job.running ? "Installing..." : "1-Click Install Aurora-4B (2.33 GB)"}</button>
+          <span class="mono" style="font-size:11.5px;color:var(--muted);">or CLI: aurora-cli llm install</span>
+        </div>
         ${jobNote}
-        ${installFormHtml}
+        <details class="raw-tech" style="margin-top:4px;">
+          <summary>Or install a custom GGUF model / local path</summary>
+          ${installFormHtml}
+        </details>
       </div>`;
   }
 }

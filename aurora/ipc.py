@@ -33,7 +33,13 @@ from Core.schema_v2 import SystemSnapshotV2
 from Data.collector_v2 import get_collector_health, get_gpu_vram_free_mb, get_sensor_health, set_workload_tag
 from Data.eventlog_monitor import _is_elevated
 from Data.storage import MetricsDB
-from aurora.assistant.installer import DEFAULT_MODEL_NAME, DEFAULT_MODEL_URL, LLMInstaller, LLMIntegrityError
+from aurora.assistant.installer import (
+    DEFAULT_MODEL_NAME,
+    DEFAULT_MODEL_URL,
+    DEFAULT_SERVER_URL,
+    LLMInstaller,
+    LLMIntegrityError,
+)
 from aurora.assistant.policy import AssistantPolicy
 from aurora.assistant.service import AssistantService
 from aurora.health import get_health_registry
@@ -453,13 +459,11 @@ class AuroraIPCServer:
         }
 
     def _start_llm_install_job(self, body: dict[str, Any]) -> dict[str, Any]:
-        server_src = str(body.get("server", "")).strip()
+        server_src = str(body.get("server", "")).strip() or DEFAULT_SERVER_URL
         model_src = str(body.get("model", "")).strip() or DEFAULT_MODEL_URL
         model_name = str(body.get("model_name", "")).strip() or DEFAULT_MODEL_NAME
         server_sha = str(body.get("server_sha256", "")).strip() or None
         model_sha = str(body.get("model_sha256", "")).strip() or None
-        if not server_src:
-            raise ValueError("Provide a local path or HTTPS URL for llama-server.exe / zip.")
 
         with self._llm_install_lock:
             if self._llm_install_status.get("running"):

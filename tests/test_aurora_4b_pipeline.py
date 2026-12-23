@@ -23,11 +23,22 @@ from scripts.verify_aurora_llm_dataset import verify_and_split_dataset, verify_r
 
 class TestAurora4BPolicyAndPrompt:
     def test_default_policy_targets_aurora_4b_vram_budget(self) -> None:
+        from aurora.assistant.installer import (
+            DEFAULT_MODEL_NAME,
+            DEFAULT_MODEL_SHA256,
+            DEFAULT_MODEL_URL,
+            DEFAULT_SERVER_URL,
+        )
+
         pol = AssistantPolicy()
         assert pol.min_free_vram_mb == 3000.0
         assert pol.model_filename == "Aurora-4B-Defender-Q4_K_M.gguf"
         assert pol.gpu_only is True
         assert "gaming" in pol.blocked_workloads
+        assert DEFAULT_MODEL_NAME == "Aurora-4B-Defender-Q4_K_M.gguf"
+        assert DEFAULT_MODEL_URL.startswith("https://huggingface.co/Fally00/Aurora-4B-Defender-GGUF/")
+        assert len(DEFAULT_MODEL_SHA256) == 64
+        assert DEFAULT_SERVER_URL.startswith("https://github.com/ggml-org/llama.cpp/")
 
     def test_system_prompt_supports_hybrid_grounded_and_general_mode(self) -> None:
         assert "LIVE HOST FACTS" in SYSTEM_PROMPT

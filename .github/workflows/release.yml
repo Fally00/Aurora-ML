@@ -115,12 +115,13 @@ jobs:
                ```
             3. **Portable ZIP:** Download `Aurora-${{ steps.meta.outputs.version }}-win64-portable.zip`, extract, and launch `Aurora.exe` (or run `.\install_aurora.ps1`).
 
-            ### Optional Local GPU Assistant (Aurora-4B or Any GGUF)
-            Aurora starts in safe **`OBSERVE`** mode with **`0 MB` GPU VRAM** used on standby. To enable local GPU chat (NVIDIA GPU with `>= 3 GB` free VRAM):
-            - Open **Models & Health -> Local GPU LLM Runtime** inside Aurora, or run:
+            ### Optional Local GPU Assistant (1-Click Aurora-4B or Any GGUF)
+            Aurora starts in safe **`OBSERVE`** mode with **`0 MB` GPU VRAM** used on standby. To enable local GPU chat (GPU with `>= 3 GB` free VRAM):
+            - Open **Models & Health -> 1-Click Install Aurora-4B (2.33 GB)** inside Aurora, or run:
               ```powershell
-              aurora-cli llm install --server <llama-server-cuda.zip> --model <Aurora-4B-Defender-Q4_K_M.gguf-or-any-GGUF>
+              aurora-cli llm install
               ```
+              *(Automatically downloads pinned Vulkan `llama-server.exe` + [`Fally00/Aurora-4B-Defender-GGUF`](https://huggingface.co/Fally00/Aurora-4B-Defender-GGUF) and verifies SHA-256 `40407f1f...`.)*
             - Or train your own Aurora-4B weights in 1 click using [`scripts/Aurora_4B_Colab.ipynb`](https://github.com/Fally00/Aurora-ML/blob/main/scripts/Aurora_4B_Colab.ipynb).
 
             ### Integrity Verification
