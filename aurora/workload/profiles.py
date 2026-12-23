@@ -423,7 +423,7 @@ class WorkloadProfileStore:
                         "drifted_metrics": list(drift["drifted_metrics"]),
                         "sample_count": profile.sample_count,
                     }
-                    LOGGER.warning(
+                    LOGGER.info(
                         "Long-term baseline drift detected for '%s' (%s); freezing updates until operator review.",
                         workload,
                         "; ".join(drift["drifted_metrics"]),

@@ -41,6 +41,22 @@ class GroundedAssistant:
                 governor_reason=governor_reason,
             )
 
+        # 0. Greetings / conversational check-ins when running in grounded fallback
+        tokens = set(q.replace("?", "").replace("!", "").replace(".", "").split())
+        if tokens and tokens <= {"hi", "hello", "hey", "yo", "sup", "hola", "greetings", "morning", "evening", "thanks", "thank", "you", "ok", "okay"}:
+            note = f" ({governor_reason})" if governor_reason else ""
+            text = (
+                f"Hello — Aurora is currently answering in lightweight grounded mode{note}. "
+                "Ask about live CPU/RAM/GPU usage, running processes, alerts, incidents, or release VRAM from other apps to load Aurora-4B on GPU."
+            )
+            return AssistantReply(
+                text=text,
+                backend="grounded",
+                proposals=[],
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                governor_reason=governor_reason,
+            )
+
         # 1. Incident / threat / malicious / remove / quarantine / fix queries
         if any(k in q for k in ("incident", "suspicious", "malicious", "threat", "remove", "quarantine", "fix", "virus", "malware", "warning", "alert")):
             text, proposals = self._answer_incidents_and_alerts(data, ask_fix=any(k in q for k in ("remove", "quarantine", "fix", "block", "suspend", "stop")))

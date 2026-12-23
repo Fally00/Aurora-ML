@@ -39,12 +39,17 @@ class AssistantService:
         self.defense_engine = defense_engine
         self.machine_id = machine_id
         self.policy = policy or AssistantPolicy.load(ASSISTANT_POLICY_PATH)
-        self.context = SafeContextBuilder(storage, defense_engine=defense_engine, machine_id=machine_id)
-        self.grounded = GroundedAssistant(self.context)
         self.worker = worker or LlamaWorkerManager(
             policy=self.policy,
             installer=LLMInstaller(LLM_DIR),
         )
+        self.context = SafeContextBuilder(
+            storage,
+            defense_engine=defense_engine,
+            worker_provider=self.worker.telemetry,
+            machine_id=machine_id,
+        )
+        self.grounded = GroundedAssistant(self.context)
         self._history: list[dict[str, str]] = []
         self._last_proposals: list[ActionProposal] = []
 
@@ -94,7 +99,7 @@ class AssistantService:
 
         messages: list[dict[str, str]] = [
             {"role": "system", "content": SYSTEM_PROMPT + "\n\n" + self.context.render_prompt_block()},
-            *self._history[-6:],
+            *self._history[-10:],
             {"role": "user", "content": question},
         ]
         try:

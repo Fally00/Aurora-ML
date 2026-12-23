@@ -11,10 +11,12 @@ import logging.handlers
 import os
 import sys
 import threading
+import time
 from collections import deque
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional, TextIO
 
+import psutil
 from rich.console import Console
 from rich.table import Table
 
@@ -63,25 +65,88 @@ LOGGER = logging.getLogger("aurora")
 
 
 class _LoggingStream(io.StringIO):
-    """Turn redirected collector writes into records on the configured logger."""
+    """Turn redirected collector writes into records on the configured logger (re-entrancy safe)."""
 
     def __init__(self, level: int):
         super().__init__()
         self.level = level
         self.pending = ""
+        self._busy = threading.local()
 
     def write(self, s: str) -> int:
-        self.pending += s
-        while "\n" in self.pending:
-            line, self.pending = self.pending.split("\n", 1)
-            if line.strip():
-                LOGGER.log(self.level, "%s", line)
-        return len(s)
+        if getattr(self._busy, "active", False):
+            # Never recurse if logging.Handler.handleError writes to sys.stderr.
+            raw_err = getattr(sys, "__stderr__", None)
+            if raw_err is not None and raw_err is not self:
+                try:
+                    raw_err.write(s)
+                except OSError:
+                    pass
+            return len(s)
+        self._busy.active = True
+        try:
+            self.pending += s
+            while "\n" in self.pending:
+                line, self.pending = self.pending.split("\n", 1)
+                if line.strip():
+                    LOGGER.log(self.level, "%s", line)
+            return len(s)
+        finally:
+            self._busy.active = False
 
     def flush(self) -> None:
-        if self.pending.strip():
-            LOGGER.log(self.level, "%s", self.pending)
-        self.pending = ""
+        if getattr(self._busy, "active", False):
+            return
+        self._busy.active = True
+        try:
+            if self.pending.strip():
+                LOGGER.log(self.level, "%s", self.pending)
+            self.pending = ""
+        finally:
+            self._busy.active = False
+
+
+class _SafeRotatingFileHandler(logging.handlers.RotatingFileHandler):
+    """Windows-safe RotatingFileHandler that tolerates transient rollover locks without recursing."""
+
+    def _reset_stream(self) -> None:
+        stream = getattr(self, "stream", None)
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+        self.stream = None  # type: ignore[assignment]
+
+    def doRollover(self) -> None:
+        try:
+            super().doRollover()
+        except (PermissionError, OSError):
+            # Another Aurora process or AV scanner briefly held aurora.log on Windows;
+            # reopen in append mode and skip this rotation cycle cleanly.
+            if self.stream is None or self.stream.closed:
+                try:
+                    self.stream = self._open()
+                except OSError:
+                    self._reset_stream()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            if self.shouldRollover(record):
+                self.doRollover()
+            logging.FileHandler.emit(self, record)
+        except (PermissionError, OSError):
+            # Reopen stream on next write; never feed handleError back into redirected stderr.
+            self._reset_stream()
+        except Exception:
+            self.handleError(record)
+
+    def handleError(self, record: logging.LogRecord) -> None:
+        _, exc, _ = sys.exc_info()
+        if isinstance(exc, (PermissionError, OSError)):
+            self._reset_stream()
+            return
+        super().handleError(record)
 
 
 def _print_alert(alert: Alert, *, stream: Optional[TextIO] = None) -> None:
@@ -271,8 +336,8 @@ def _setup_dashboard_logging() -> None:
 
     log_path = os.path.join(os.path.dirname(DB_PATH), "aurora.log")
     os.makedirs(os.path.dirname(log_path), exist_ok=True)
-    file_handler = logging.handlers.RotatingFileHandler(
-        log_path, maxBytes=1_000_000, backupCount=3, encoding="utf-8"
+    file_handler = _SafeRotatingFileHandler(
+        log_path, maxBytes=1_000_000, backupCount=3, encoding="utf-8", delay=True
     )
     file_handler.setFormatter(
         logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -293,10 +358,15 @@ def _configure_logging(*, dashboard: bool) -> None:
 
 
 def _recent_warnings() -> list[str]:
-    """Return the most recent captured WARNING+ log lines."""
+    """Return the most recent captured WARNING+ log lines (full readable text, deduplicated)."""
     if _LOG_CAPTURE is None:
         return []
-    return [f"{record.levelname[0]} {record.getMessage()[:60]}" for record in list(_LOG_CAPTURE.records)[-6:]]
+    seen: list[str] = []
+    for record in list(_LOG_CAPTURE.records)[-12:]:
+        msg = record.getMessage().strip()
+        if msg and msg not in seen:
+            seen.append(msg)
+    return seen[-6:]
 
 
 # ── Dashboard & Headless Engine / Tray ──────────────────────────────────
@@ -329,14 +399,32 @@ def _run_engine(
     tab: str = "overview",
 ) -> int:
     """Run the always-on headless defense engine with loopback IPC + optional Win32 tray."""
+    from Data.eventlog_monitor import _is_elevated
+
     existing = AuroraIPCClient.discover()
     if existing is not None:
-        if open_gui:
-            open_desktop_window(existing.info.gui_url(tab=tab), blocking=False)
-            print(f"Connected to running Aurora engine (PID {existing.info.pid}) on {existing.info.base_url}")
+        # If the user explicitly relaunched Aurora as Administrator while a non-admin engine
+        # was already running, gracefully replace the non-admin engine so Event Log & elevated
+        # sensors actually activate.
+        if _is_elevated() and not existing.info.elevated:
+            LOGGER.info(
+                "Replacing non-elevated Aurora engine (PID %d) with elevated Administrator instance",
+                existing.info.pid,
+            )
+            try:
+                existing.post("/api/shutdown", timeout=2.0)
+            except Exception:
+                pass
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and psutil.pid_exists(existing.info.pid):
+                time.sleep(0.15)
         else:
-            print(f"Aurora engine is already running (PID {existing.info.pid}) on {existing.info.base_url}")
-        return 0
+            if open_gui:
+                open_desktop_window(existing.info.gui_url(tab=tab), blocking=False)
+                print(f"Connected to running Aurora engine (PID {existing.info.pid}) on {existing.info.base_url}")
+            else:
+                print(f"Aurora engine is already running (PID {existing.info.pid}) on {existing.info.base_url}")
+            return 0
 
     shutdown_event = threading.Event()
     ipc_holder: dict[str, Optional[AuroraIPCServer]] = {"server": None}

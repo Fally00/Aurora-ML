@@ -87,7 +87,7 @@ class LLMInstaller:
         self.llm_dir = Path(llm_dir)
         self.manifest_path = self.llm_dir / "manifest.json"
 
-    def status(self) -> LLMInstallStatus:
+    def status(self, *, verify_hashes: bool = True) -> LLMInstallStatus:
         if not self.manifest_path.exists():
             return LLMInstallStatus(
                 installed=False,
@@ -96,7 +96,7 @@ class LLMInstaller:
                 error="Not installed (run: aurora llm install)",
             )
         try:
-            manifest = self.verify()
+            manifest = self.verify() if verify_hashes else self._check_manifest_files()
             model_rel = str(manifest["model_file"])
             bin_rel = str(manifest["binary_file"])
             model_path = self.llm_dir / model_rel
@@ -104,12 +104,13 @@ class LLMInstaller:
             size_mb = model_path.stat().st_size / (1024 ** 2) if model_path.exists() else 0.0
             return LLMInstallStatus(
                 installed=True,
-                verified=True,
+                verified=verify_hashes,
                 llm_dir=str(self.llm_dir),
                 binary_path=str(bin_path),
                 model_path=str(model_path),
                 model_name=model_path.name,
                 model_size_mb=size_mb,
+                error=None if verify_hashes else "Verifying SHA-256 integrity...",
             )
         except (LLMIntegrityError, OSError, ValueError, KeyError) as exc:
             return LLMInstallStatus(
@@ -119,8 +120,8 @@ class LLMInstaller:
                 error=str(exc),
             )
 
-    def verify(self) -> dict[str, Any]:
-        """Verify SHA-256 digests of the binary and GGUF model against manifest.json."""
+    def _check_manifest_files(self) -> dict[str, Any]:
+        """Fast metadata check (manifest structure + path containment + file existence, <1 ms)."""
         if not self.manifest_path.exists():
             raise LLMIntegrityError(f"Missing LLM manifest at {self.manifest_path}")
         try:
@@ -132,12 +133,22 @@ class LLMInstaller:
         if not isinstance(files_sha, dict) or not files_sha:
             raise LLMIntegrityError("LLM manifest missing files_sha256")
 
-        for rel_name, expected in files_sha.items():
+        llm_root = str(self.llm_dir.resolve())
+        for rel_name in files_sha:
             target = (self.llm_dir / str(rel_name)).resolve()
-            if not str(target).startswith(str(self.llm_dir.resolve())):
+            if not str(target).startswith(llm_root):
                 raise LLMIntegrityError(f"Path traversal rejected in manifest: {rel_name!r}")
             if not target.exists():
                 raise LLMIntegrityError(f"Missing LLM artifact: {rel_name}")
+        return manifest
+
+    def verify(self) -> dict[str, Any]:
+        """Verify SHA-256 digests of the binary and GGUF model against manifest.json."""
+        manifest = self._check_manifest_files()
+        files_sha = manifest["files_sha256"]
+
+        for rel_name, expected in files_sha.items():
+            target = (self.llm_dir / str(rel_name)).resolve()
             actual = _sha256_file(target)
             if actual.lower() != str(expected).lower():
                 raise LLMIntegrityError(

@@ -9,7 +9,7 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/Fally00/Aurora-ML/ci.yml?branch=main&style=flat-square&label=CI&logo=githubactions&logoColor=white)](https://github.com/Fally00/Aurora-ML/actions/workflows/ci.yml)
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0ea5e9?style=flat-square&logo=windows&logoColor=white)
 ![Python](https://img.shields.io/badge/Python-3.12-1e293b?style=flat-square&logo=python&logoColor=38bdf8)
-![Tests](https://img.shields.io/badge/Tests-204%20Passed-10b981?style=flat-square)
+![Tests](https://img.shields.io/badge/Tests-209%20Passed-10b981?style=flat-square)
 ![Default Mode](https://img.shields.io/badge/Default%20Posture-OBSERVE%20(Safe)-0f172a?style=flat-square)
 ![ML Runtime](https://img.shields.io/badge/ML%20Runtime-Pure%20NumPy%20%7C%20Zero%20Pickle-6366f1?style=flat-square)
 
@@ -93,6 +93,7 @@ aurora/
   ipc.py               Authenticated 127.0.0.1 loopback HTTP + SSE server, 60-sample ring buffer, thin RPC client
   incidents.py         Entity-graph correlator, noisy-OR scoring, SQLite incident store, explanations
   telemetry/
+    win_procs.py       Single-call Windows NtQuerySystemInformation snapshotter (~5-8 ms vs O(N^2) psutil fallback)
     process_tracker.py Process lifecycle, PPID ancestry, LRU SHA-256 exe cache, argument-aware cmdline redaction
     network_tracker.py Active inet sockets, durations, external endpoint ownership
   workload/
@@ -110,11 +111,11 @@ aurora/
     temporal.py        Sustained anomaly window, CUSUM change-point, repetition, multi-stage sequences
     ml_detector.py     Local verified model inference + workload baseline fusion
   assistant/
-    policy.py          GPU-only, VRAM (>= 3800 MB for Aurora-4B), and gaming workload barriers
+    policy.py          GPU-only, VRAM (>= 3000 MB for Aurora-4B), and gaming workload barriers
     context.py         Read-only SafeContextBuilder with <UNTRUSTED_TELEMETRY> injection delimiters & hybrid prompt
     grounded.py        Zero-weight deterministic Q&A & proposal fallback (0 MB extra RAM/VRAM)
-    installer.py       SHA-256-verified installer for pinned CUDA llama-server.exe + GGUF model
-    worker.py          On-demand GPU child worker (--n-gpu-layers 999) + Win32 Job Object (KILL_ON_JOB_CLOSE)
+    installer.py       SHA-256-verified installer for pinned Vulkan/CUDA llama-server.exe + GGUF model
+    worker.py          Serialized single-instance GPU worker (--n-gpu-layers 999 --parallel 1 --flash-attn on --cache-type-k/v q8_0) + Win32 Job Object
     service.py         Unified AssistantService bridging governor, GPU worker, fallback, and ResponseEngine
   gui/
     desktop.py         On-demand borderless desktop window launcher (pywebview -> Edge --app -> browser)
@@ -231,10 +232,10 @@ py -3.12 -m venv .venv
 
 ## Aurora-4B: On-Demand GPU Assistant
 
-Aurora embeds a **GPU-only, zero-standby-VRAM** conversational defense advisor (`Aurora-4B-Defender-Q4_K_M.gguf`, ~2.6 GB weights / ~3.3 GB VRAM on an 8 GB NVIDIA GPU) with an automatic zero-weight deterministic fallback.
+Aurora embeds a **GPU-only, zero-standby-VRAM** conversational defense advisor (`Aurora-4B-Defender-Q4_K_M.gguf`, ~2.38 GB Q4_K_M weights / **~2.7 GB** active VRAM on an 8 GB NVIDIA RTX 5050, **4.8s** cold load, **~1.9s** reply latency) with an automatic zero-weight deterministic fallback.
 
-- **True `0 MB` VRAM Unload:** `llama-server.exe` runs as an isolated child process attached to a **Win32 Job Object (`KILL_ON_JOB_CLOSE`)** with `--n-gpu-layers 999`. Closing chat (`Esc` / `/exit`), entering a `gaming` workload, or hitting the idle timeout terminates the worker immediately so Windows + CUDA reclaim 100% of VRAM and RAM.
-- **Hardware & Workload Barriers:** Requires a dedicated NVIDIA GPU with `>= 3800 MB` free VRAM and blocks GPU loading during `gaming`. Otherwise seamlessly answers in grounded zero-weight mode over live SQLite telemetry and incidents.
+- **True `0 MB` VRAM Unload:** `llama-server.exe` runs as a single serialized child process attached to a **Win32 Job Object (`KILL_ON_JOB_CLOSE`)** with `--n-gpu-layers 999 --parallel 1 --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 --reasoning off`. Clicking **Release VRAM**, switching away from chat, entering a `gaming` workload, or hitting the idle timeout terminates the worker in `< 1s` so Windows + GPU drivers reclaim 100% of VRAM and RAM.
+- **Hardware & Workload Barriers:** Requires a dedicated NVIDIA GPU with `>= 3000 MB` free VRAM and blocks GPU loading during `gaming`. Otherwise seamlessly answers in grounded zero-weight mode over live SQLite telemetry and incidents.
 - **Hybrid Grounded + General Mode:** Live questions about *this PC* stay strictly grounded inside sanitized `<UNTRUSTED_TELEMETRY>` delimiters (neutralizing prompt-injection breakouts), while general Windows, security, networking, and systems questions are answered naturally.
 - **Propose-Only Boundary:** The assistant has zero shell or filesystem access. Containment suggestions emit structured `PROPOSAL:` JSON validated deterministically by `SafetyPolicy` and held for explicit operator `/approve <id>`.
 
@@ -282,15 +283,15 @@ Evaluated under strict leakage-free group splits (`Data/datasets/preprocessing_m
 | Subsystem | Implemented | Automated Tests | Host Validated (Windows 11) | Remaining Validation |
 | :--- | :---: | :--- | :--- | :--- |
 | WAL Storage, Thread Ownership, 7d Retention & 24h Cmdline Scrub | Yes | Concurrency, SQL validation, retention | Yes | Multi-day rollover soak |
-| Collector v2 + NVML GPU + Optional LHM WMI | Yes | Unit + degraded fallback | Live RTX 5050 NVML verified | 10-min multi-workload + LHM soak |
-| Process/Network Trackers + Argument-Aware Cmdline Redaction | Yes | Redaction, lifecycle, PID reuse | Process tracker live | Elevated network soak |
+| Collector v2 + NVML GPU + Windows ACPI Thermal / LHM WMI | Yes | Unit + degraded fallback | Live RTX 5050 NVML + native Windows ACPI thermal verified | 10-min multi-workload soak |
+| Process/Network Trackers + Single-Call `NtQuerySystemInformation` + Cmdline Redaction | Yes | Redaction, lifecycle, PID reuse, Win32 snapshot | Live (`~5 ms` steady poll) | Elevated network soak |
 | Module B Watchdog File Monitor + Event Log Listener | Yes | Scratch suppression, delete-burst, mocked Win32 logs | Real Windows scenario runner | Elevated Event Log soak |
 | Workload Engine + Probationary Guard + Persistent Drift Freeze | Yes | Drift freeze across restarts, rollback | Live benchmark ticks | Labeled 5-workload recordings |
 | Local Pure-NumPy ML + SHA-256 Registry + Purged Splits | Yes | Tamper/pickle rejection, rollback | `0.26 ms` mean inference | Multi-day host calibration |
 | Priority-Fair DefenseEngine (SQLite Alert Spillover + Anti-Starvation) | Yes | Spillover fairness, stuck-worker timeout | SQLite persistence + IPC | Adversarial red-team VM |
-| Response Engine + HMAC Vault + Fail-Closed Identity + Serialized Panic | Yes | Adversarial suite (`204 passed`) | Live quarantine vault + Win32 ACLs | Elevated live `netsh` + VM red-team |
-| Desktop GUI, Win32 Tray, Loopback IPC, Textual TUI, `--onedir` Bundle | Yes | IPC auth, slim CLI, CI Windows & Linux | `dist\Aurora\Aurora.exe` + `aurora-cli.exe` | Code-signed release distribution |
-| Aurora-4B GPU Assistant & QLoRA/Colab Pipeline | Yes | SafetyPolicy dataset gate, Win32 Job Object | Grounded mode + RTX 5050 VRAM probe | Live `Aurora-4B` GGUF token-speed soak |
+| Response Engine + HMAC Vault + Fail-Closed Identity + Serialized Panic | Yes | Adversarial suite (`209 passed`) | Live quarantine vault + Win32 ACLs | Elevated live `netsh` + VM red-team |
+| Desktop GUI, Win32 Tray, Loopback IPC (Admin takeover + async LLM verify), Textual TUI, `--onedir` Bundle | Yes | IPC auth, slim CLI, CI Windows & Linux | `dist\Aurora\Aurora.exe` + `aurora-cli.exe` | Code-signed release distribution |
+| Aurora-4B GPU Assistant & QLoRA/Colab Pipeline | Yes | SafetyPolicy dataset gate, single-spawn lock, Win32 Job Object | Live `Aurora-4B-Defender-Q4_K_M.gguf` on RTX 5050 (`2.7 GB` VRAM, `~1.9s` replies, `0 MB` unload) | Extended multi-hour chat soak |
 
 ---
 

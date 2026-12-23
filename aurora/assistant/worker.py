@@ -6,6 +6,7 @@ import ctypes
 import json
 import logging
 import os
+import re
 import secrets
 import socket
 import subprocess
@@ -24,6 +25,19 @@ from aurora.assistant.policy import AssistantGovernor, AssistantPolicy, Governor
 from aurora.health import HealthTracker, get_health_registry
 
 LOGGER = logging.getLogger(__name__)
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL | re.IGNORECASE)
+_ORPHAN_THINK_RE = re.compile(r"</?think>\s*", re.IGNORECASE)
+
+
+def _clean_llm_reply(text: str) -> str:
+    """Strip Qwen3 reasoning tags or stray leading chat-template artifacts."""
+    cleaned = _THINK_BLOCK_RE.sub("", text)
+    cleaned = _ORPHAN_THINK_RE.sub("", cleaned).strip()
+    if cleaned.startswith("%\n"):
+        cleaned = cleaned[2:].lstrip()
+    elif cleaned == "%":
+        cleaned = ""
+    return cleaned
 
 
 class _Win32JobObject:
@@ -122,6 +136,7 @@ class WorkerTelemetry:
     state: str  # unloaded | starting | ready | blocked | error
     pid: Optional[int] = None
     host_rss_mb: float = 0.0
+    vram_used_mb: float = 0.0
     vram_free_mb: Optional[float] = None
     model_name: Optional[str] = None
     reason: str = ""
@@ -132,6 +147,7 @@ class WorkerTelemetry:
             "state": self.state,
             "pid": self.pid,
             "host_rss_mb": round(self.host_rss_mb, 1),
+            "vram_used_mb": round(self.vram_used_mb, 0),
             "vram_free_mb": round(self.vram_free_mb, 0) if self.vram_free_mb is not None else None,
             "model_name": self.model_name,
             "reason": self.reason,
@@ -149,7 +165,7 @@ class LlamaWorkerManager:
         vram_free_provider: Callable[[], Optional[float]] = get_gpu_vram_free_mb,
         popen_factory: Callable[..., Any] = subprocess.Popen,
         health_probe: Optional[Callable[[str, str], bool]] = None,
-        startup_timeout_seconds: float = 25.0,
+        startup_timeout_seconds: float = 30.0,
     ) -> None:
         self.policy = policy or AssistantPolicy()
         self.governor = AssistantGovernor(self.policy)
@@ -160,14 +176,19 @@ class LlamaWorkerManager:
         self._startup_timeout = startup_timeout_seconds
 
         self._lock = threading.Lock()
+        self._lifecycle_lock = threading.Lock()
+        self._cancel_load = threading.Event()
         self._proc: Any = None
         self._job: Optional[_Win32JobObject] = None
         self._port: Optional[int] = None
         self._api_key: str = ""
         self._model_name: Optional[str] = None
         self._state: str = "unloaded"
-        self._last_reason: str = "idle"
+        self._last_reason: str = "standby"
         self._last_activity: float = 0.0
+        self._pre_load_vram_free_mb: Optional[float] = None
+        self._verified_manifest_sig: Optional[tuple[int, int]] = None
+        self._verified_manifest: Optional[dict[str, Any]] = None
         self._health = HealthTracker("llm_worker")
         self._health.mark_stopped(reason="standby (0 MB VRAM)")
         get_health_registry().register(self._health)
@@ -177,15 +198,37 @@ class LlamaWorkerManager:
         with self._lock:
             return self._proc is not None and self._proc.poll() is None
 
+    def _manifest_sig(self) -> Optional[tuple[int, int]]:
+        try:
+            st = self.installer.manifest_path.stat()
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def _get_verified_manifest(self) -> dict[str, Any]:
+        """Verify SHA-256 once per manifest version so ask() never re-hashes 2.4 GB per turn."""
+        sig = self._manifest_sig()
+        if sig is not None and self._verified_manifest is not None and self._verified_manifest_sig == sig:
+            # Quick existence check (<0.1 ms) alongside cached SHA-256 verification.
+            model_path = self.installer.llm_dir / str(self._verified_manifest["model_file"])
+            bin_path = self.installer.llm_dir / str(self._verified_manifest["binary_file"])
+            if model_path.exists() and bin_path.exists():
+                return self._verified_manifest
+        manifest = self.installer.verify()
+        self._verified_manifest_sig = sig
+        self._verified_manifest = manifest
+        return manifest
+
     def telemetry(self) -> WorkerTelemetry:
         free_vram = self._vram_free_provider()
         with self._lock:
             proc = self._proc
             running = proc is not None and proc.poll() is None
             pid = int(proc.pid) if running and getattr(proc, "pid", None) else None
-            state = self._state if running else ("unloaded" if self._state == "ready" else self._state)
-            model = self._model_name if running else None
+            state = self._state if (running or self._state == "starting") else ("unloaded" if self._state == "ready" else self._state)
+            model = self._model_name if (running or self._state == "starting") else None
             reason = self._last_reason
+            pre_free = self._pre_load_vram_free_mb if running else None
 
         rss_mb = 0.0
         if pid is not None:
@@ -194,129 +237,168 @@ class LlamaWorkerManager:
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 rss_mb = 0.0
 
+        vram_used_mb = 0.0
+        if running and pre_free is not None and free_vram is not None:
+            vram_used_mb = max(0.0, pre_free - free_vram)
+
         return WorkerTelemetry(
             running=running,
             state=state,
             pid=pid,
             host_rss_mb=rss_mb,
+            vram_used_mb=vram_used_mb,
             vram_free_mb=free_vram,
             model_name=model,
             reason=reason,
         )
 
     def ensure_loaded(self, *, workload: str) -> GovernorDecision:
-        """Check hardware/workload barriers and spawn the GPU-only worker if allowed."""
-        free_vram = self._vram_free_provider()
-        install_status = self.installer.status()
-        already_running = self.is_running
+        """Check hardware/workload barriers and spawn at most one GPU-only worker."""
+        with self._lifecycle_lock:
+            self._cancel_load.clear()
+            free_vram = self._vram_free_provider()
+            already_running = self.is_running
 
-        decision = self.governor.evaluate(
-            workload=workload,
-            free_vram_mb=free_vram,
-            worker_installed=install_status.installed and install_status.verified,
-            worker_already_running=already_running,
-        )
-        if not decision.allowed:
             if already_running:
-                self.unload(reason=decision.reason)
-            with self._lock:
-                self._state = "blocked"
-                self._last_reason = decision.reason
-            return decision
+                decision = self.governor.evaluate(
+                    workload=workload,
+                    free_vram_mb=free_vram,
+                    worker_installed=True,
+                    worker_already_running=True,
+                )
+                if not decision.allowed:
+                    self._unload_locked(reason=decision.reason)
+                    with self._lock:
+                        self._state = "blocked"
+                        self._last_reason = decision.reason
+                    return decision
+                with self._lock:
+                    self._last_activity = time.monotonic()
+                return decision
 
-        if already_running:
-            with self._lock:
-                self._last_activity = time.monotonic()
-            return decision
-
-        # Re-verify SHA-256 right before spawning binary & weights.
-        try:
-            manifest = self.installer.verify()
-        except LLMIntegrityError as exc:
-            msg = f"Refused to start LLM worker: {exc}"
-            LOGGER.warning(msg)
-            self._health.record_error(exc, recoverable=False)
-            with self._lock:
-                self._state = "error"
-                self._last_reason = msg
-            return GovernorDecision(False, "grounded", msg, free_vram)
-
-        bin_path = str(self.installer.llm_dir / manifest["binary_file"])
-        model_path = str(self.installer.llm_dir / manifest["model_file"])
-        port = _pick_free_loopback_port()
-        api_key = secrets.token_hex(24)
-
-        cmd = [
-            bin_path,
-            "--model", model_path,
-            "--host", "127.0.0.1",
-            "--port", str(port),
-            "--api-key", api_key,
-            "--n-gpu-layers", "999",  # GPU-only: offload all layers to dedicated VRAM
-            "--ctx-size", str(self.policy.max_context_tokens),
-            "--no-webui",
-        ]
-
-        with self._lock:
-            self._state = "starting"
-            self._last_reason = "loading model into VRAM"
-            self._health.mark_starting(model=manifest["model_file"], port=port)
-
-        try:
-            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-            proc = self._popen_factory(
-                cmd,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=creationflags,
+            # Fast pre-check before touching SHA-256 so blocked workloads / missing files bail in <1 ms.
+            quick_status = self.installer.status(verify_hashes=False)
+            decision = self.governor.evaluate(
+                workload=workload,
+                free_vram_mb=free_vram,
+                worker_installed=quick_status.installed and (quick_status.error in (None, "Verifying SHA-256 integrity...")),
+                worker_already_running=False,
             )
-            job = _Win32JobObject()
-            if getattr(proc, "pid", None):
-                job.attach(int(proc.pid))
-        except OSError as exc:
-            msg = f"Failed to spawn llama-server: {exc}"
-            LOGGER.warning(msg)
-            self._health.record_error(exc, recoverable=True)
+            if not decision.allowed:
+                with self._lock:
+                    self._state = "blocked"
+                    self._last_reason = decision.reason
+                return decision
+
+            # Verify SHA-256 once per manifest before spawning binary & weights.
+            try:
+                manifest = self._get_verified_manifest()
+            except LLMIntegrityError as exc:
+                msg = f"Refused to start LLM worker: {exc}"
+                LOGGER.warning(msg)
+                self._health.record_error(exc, recoverable=False)
+                with self._lock:
+                    self._state = "error"
+                    self._last_reason = msg
+                return GovernorDecision(False, "grounded", msg, free_vram)
+
+            if self._cancel_load.is_set():
+                return GovernorDecision(False, "grounded", "Load cancelled by user.", free_vram)
+
+            bin_path = str(self.installer.llm_dir / manifest["binary_file"])
+            model_path = str(self.installer.llm_dir / manifest["model_file"])
+            port = _pick_free_loopback_port()
+            api_key = secrets.token_hex(24)
+
+            cmd = [
+                bin_path,
+                "--model", model_path,
+                "--host", "127.0.0.1",
+                "--port", str(port),
+                "--api-key", api_key,
+                "--n-gpu-layers", "999",
+                "--ctx-size", str(self.policy.max_context_tokens),
+                "--parallel", "1",
+                "--flash-attn", "on",
+                "--cache-type-k", "q8_0",
+                "--cache-type-v", "q8_0",
+                "--batch-size", "512",
+                "--no-warmup",
+                "--reasoning", "off",
+                "--no-webui",
+            ]
+
             with self._lock:
-                self._state = "error"
-                self._last_reason = msg
-            return GovernorDecision(False, "grounded", msg, free_vram)
+                self._state = "starting"
+                self._model_name = str(manifest["model_file"])
+                self._pre_load_vram_free_mb = free_vram
+                self._last_reason = "loading model into VRAM"
+                self._health.mark_starting(model=manifest["model_file"], port=port)
 
-        base_url = f"http://127.0.0.1:{port}"
-        deadline = time.monotonic() + self._startup_timeout
-        ready = False
-        while time.monotonic() < deadline:
-            if proc.poll() is not None:
-                break
-            if self._health_probe(base_url, api_key):
-                ready = True
-                break
-            time.sleep(0.2)
+            try:
+                creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+                proc = self._popen_factory(
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=creationflags,
+                )
+                job = _Win32JobObject()
+                if getattr(proc, "pid", None):
+                    job.attach(int(proc.pid))
+            except OSError as exc:
+                msg = f"Failed to spawn llama-server: {exc}"
+                LOGGER.warning(msg)
+                self._health.record_error(exc, recoverable=True)
+                with self._lock:
+                    self._state = "error"
+                    self._model_name = None
+                    self._pre_load_vram_free_mb = None
+                    self._last_reason = msg
+                return GovernorDecision(False, "grounded", msg, free_vram)
 
-        if not ready:
-            self._terminate_process(proc, job)
-            msg = "LLM worker exited or timed out before becoming ready on GPU."
-            self._health.record_error(msg, recoverable=True)
+            # Track immediately so unload() or telemetry() always sees the active child process.
             with self._lock:
-                self._state = "error"
-                self._last_reason = msg
-            return GovernorDecision(False, "grounded", msg, free_vram)
+                self._proc = proc
+                self._job = job
+                self._port = port
+                self._api_key = api_key
 
-        with self._lock:
-            self._proc = proc
-            self._job = job
-            self._port = port
-            self._api_key = api_key
-            self._model_name = str(manifest["model_file"])
-            self._state = "ready"
-            self._last_reason = "loaded in VRAM"
-            self._last_activity = time.monotonic()
+            base_url = f"http://127.0.0.1:{port}"
+            deadline = time.monotonic() + self._startup_timeout
+            ready = False
+            while time.monotonic() < deadline:
+                if self._cancel_load.is_set() or proc.poll() is not None:
+                    break
+                if self._health_probe(base_url, api_key):
+                    ready = True
+                    break
+                time.sleep(0.15)
 
-        self._health.record_success(model=manifest["model_file"], pid=getattr(proc, "pid", None))
-        return decision
+            if not ready or self._cancel_load.is_set():
+                self._unload_locked(reason="cancelled" if self._cancel_load.is_set() else "startup_failed")
+                msg = (
+                    "GPU load cancelled."
+                    if self._cancel_load.is_set()
+                    else "LLM worker exited or timed out before becoming ready on GPU."
+                )
+                if not self._cancel_load.is_set():
+                    self._health.record_error(msg, recoverable=True)
+                    with self._lock:
+                        self._state = "error"
+                        self._last_reason = msg
+                return GovernorDecision(False, "grounded", msg, self._vram_free_provider())
 
-    def unload(self, *, reason: str = "closed") -> bool:
-        """Terminate the child worker so Windows + CUDA reclaim 100% of VRAM & RAM."""
+            with self._lock:
+                self._state = "ready"
+                self._last_reason = "loaded in VRAM"
+                self._last_activity = time.monotonic()
+
+            self._health.record_success(model=manifest["model_file"], pid=getattr(proc, "pid", None))
+            return decision
+
+    def _unload_locked(self, *, reason: str = "closed") -> bool:
+        """Internal teardown called while holding _lifecycle_lock."""
         with self._lock:
             proc = self._proc
             job = self._job
@@ -325,16 +407,49 @@ class LlamaWorkerManager:
             self._port = None
             self._api_key = ""
             self._model_name = None
+            self._pre_load_vram_free_mb = None
             self._state = "unloaded"
             self._last_reason = reason
 
-        if proc is None:
-            return False
+        had_proc = proc is not None
+        if proc is not None:
+            self._terminate_process(proc, job)
+        elif job is not None:
+            job.close()
 
-        self._terminate_process(proc, job)
+        # Also clean up any stray child llama-server processes belonging to this Aurora process.
+        killed_stray = self._cleanup_child_llama_processes()
         self._health.mark_stopped(reason=reason)
-        LOGGER.info("Unloaded LLM worker (%s); VRAM reclaimed", reason)
-        return True
+        if had_proc or killed_stray:
+            LOGGER.info("Unloaded LLM worker (%s); VRAM reclaimed", reason)
+        return had_proc or killed_stray
+
+    def unload(self, *, reason: str = "closed") -> bool:
+        """Terminate the child worker so Windows + GPU reclaim 100% of VRAM & RAM."""
+        self._cancel_load.set()
+        with self._lifecycle_lock:
+            return self._unload_locked(reason=reason)
+
+    @staticmethod
+    def _cleanup_child_llama_processes() -> bool:
+        killed = False
+        try:
+            me = psutil.Process(os.getpid())
+            for child in me.children(recursive=True):
+                try:
+                    if "llama-server" in (child.name() or "").lower():
+                        child.terminate()
+                        try:
+                            child.wait(timeout=2.0)
+                        except psutil.TimeoutExpired:
+                            child.kill()
+                            child.wait(timeout=1.0)
+                        killed = True
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    continue
+        except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+            pass
+        return killed
 
     def handle_workload_change(self, new_workload: str) -> bool:
         """Immediately force-unload if the host enters a blocked workload (e.g. gaming)."""
@@ -359,7 +474,7 @@ class LlamaWorkerManager:
         messages: list[dict[str, str]],
         *,
         max_tokens: Optional[int] = None,
-        timeout_seconds: float = 45.0,
+        timeout_seconds: float = 60.0,
     ) -> str:
         """Send a chat completion request to the local loopback llama-server."""
         with self._lock:
@@ -373,7 +488,8 @@ class LlamaWorkerManager:
             {
                 "messages": messages,
                 "max_tokens": max_tokens or self.policy.max_response_tokens,
-                "temperature": 0.2,
+                "temperature": 0.4,
+                "chat_template_kwargs": {"enable_thinking": False},
                 "stream": False,
             }
         ).encode("utf-8")
@@ -391,10 +507,10 @@ class LlamaWorkerManager:
         choices = body.get("choices") or []
         if not choices:
             raise RuntimeError("Empty completion from local LLM worker")
-        content = choices[0].get("message", {}).get("content", "")
+        content = _clean_llm_reply(str(choices[0].get("message", {}).get("content", "")))
         with self._lock:
             self._last_activity = time.monotonic()
-        return str(content).strip()
+        return content
 
     @staticmethod
     def _default_health_probe(base_url: str, api_key: str) -> bool:

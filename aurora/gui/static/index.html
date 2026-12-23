@@ -58,18 +58,19 @@
   .nav-btn:hover { background: var(--bg-hover); color: var(--text); }
   .nav-btn.active { background: rgba(56,189,248,0.13); border-color: rgba(56,189,248,0.35); color: #f8fafc; }
   .pill-count {
-    font-size: 11px; font-weight: 700; padding: 1px 7px; border-radius: 999px;
-    background: rgba(148,163,184,0.15); color: var(--text);
+    font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 999px;
+    background: rgba(148,163,184,0.15); color: var(--text); white-space: nowrap;
   }
+  .pill-count.ok { background: rgba(16,185,129,0.2); color: #6ee7b7; }
   .pill-count.warn { background: rgba(245,158,11,0.22); color: #fcd34d; }
   .pill-count.crit { background: rgba(239,68,68,0.25); color: #fca5a5; }
 
   .side-footer {
-    margin-top: auto; padding-top: 12px; border-top: 1px solid var(--border);
-    display: flex; flex-direction: column; gap: 8px; font-size: 11.5px; color: var(--muted);
+    margin-top: auto; padding: 12px 6px 2px; border-top: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 11.5px; color: var(--muted); gap: 8px;
   }
-  .rss-meter { height: 5px; background: #17233a; border-radius: 99px; overflow: hidden; }
-  .rss-fill { height: 100%; background: var(--green); width: 35%; transition: width 0.4s; }
+  .conn-indicator { display: inline-flex; align-items: center; gap: 6px; }
 
   /* Main area */
   .main { display: flex; flex-direction: column; min-width: 0; overflow: hidden; }
@@ -83,37 +84,50 @@
     padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
     background: var(--bg-card); border: 1px solid var(--border);
   }
-  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); flex-shrink: 0; }
   .dot.warn { background: var(--amber); }
   .dot.crit { background: var(--red); }
+  .dot.idle { background: #64748b; }
 
+  .mode-wrap { display: inline-flex; align-items: center; gap: 8px; }
+  .mode-label { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.5px; color: var(--muted); }
   .mode-group { display: inline-flex; background: var(--bg); border: 1px solid var(--border); border-radius: 9px; padding: 2px; }
   .mode-btn {
-    border: none; background: transparent; padding: 5px 11px; border-radius: 7px;
-    font-size: 11.5px; font-weight: 700; cursor: pointer; color: var(--muted);
+    border: none; background: transparent; padding: 5px 12px; border-radius: 7px;
+    font-size: 11.5px; font-weight: 600; cursor: pointer; color: var(--muted); transition: 0.14s;
   }
-  .mode-btn.active { background: var(--accent); color: #05131f; }
-  .mode-btn.active.assist { background: var(--amber); color: #1c1002; }
-  .mode-btn.active.auto { background: var(--green); color: #031f16; }
+  .mode-btn:hover { color: var(--text); }
+  .mode-btn.active { background: rgba(56,189,248,0.2); color: #7dd3fc; }
+  .mode-btn.active.assist { background: rgba(245,158,11,0.22); color: #fcd34d; }
+  .mode-btn.active.auto { background: rgba(16,185,129,0.22); color: #6ee7b7; }
 
   .btn {
     border: 1px solid var(--border); background: var(--bg-card); color: var(--text);
     padding: 6px 12px; border-radius: 8px; font-size: 12px; font-weight: 600; cursor: pointer;
     transition: 0.14s;
   }
-  .btn:hover { background: var(--bg-hover); }
+  .btn:hover:not(:disabled) { background: var(--bg-hover); }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
   .btn.primary { background: var(--accent); color: #04131d; border-color: transparent; }
-  .btn.primary:hover { filter: brightness(1.08); }
-  .btn.danger { background: rgba(239,68,68,0.18); border-color: rgba(239,68,68,0.5); color: #fca5a5; }
-  .btn.danger:hover { background: rgba(239,68,68,0.3); }
+  .btn.primary:hover:not(:disabled) { filter: brightness(1.08); }
+  .btn.danger { background: rgba(239,68,68,0.16); border-color: rgba(239,68,68,0.45); color: #fca5a5; }
+  .btn.danger:hover:not(:disabled) { background: rgba(239,68,68,0.28); }
   .btn.success { background: rgba(16,185,129,0.2); border-color: rgba(16,185,129,0.5); color: #6ee7b7; }
-  .btn.sm { padding: 4px 9px; font-size: 11.5px; }
+  .btn.sm { padding: 4px 10px; font-size: 11.5px; }
 
   .warn-banner {
-    display: none; padding: 7px 20px; background: rgba(245,158,11,0.14);
-    border-bottom: 1px solid rgba(245,158,11,0.35); color: #fcd34d; font-size: 12px;
+    display: none; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 8px 20px; background: rgba(245,158,11,0.12);
+    border-bottom: 1px solid rgba(245,158,11,0.32); color: #fde68a; font-size: 12.5px; line-height: 1.4;
   }
-  .warn-banner.show { display: block; }
+  .warn-banner.show { display: flex; }
+  .warn-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  .warn-dismiss {
+    background: transparent; border: 1px solid rgba(245,158,11,0.4); color: #fde68a;
+    border-radius: 6px; padding: 2px 8px; font-size: 11.5px; font-weight: 600;
+    cursor: pointer; flex-shrink: 0;
+  }
+  .warn-dismiss:hover { background: rgba(245,158,11,0.22); }
 
   .content { flex: 1; overflow-y: auto; padding: 18px 20px 24px; }
   .view { display: none; }
@@ -184,7 +198,7 @@
   .toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 12px; }
   .input {
     background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
-    padding: 7px 11px; font-size: 13px; outline: none; min-width: 220px;
+    padding: 8px 12px; font-size: 13px; outline: none; min-width: 220px;
   }
   .input:focus { border-color: var(--accent); }
 
@@ -194,31 +208,66 @@
     border-radius: 10px; padding: 12px; margin-bottom: 10px; cursor: pointer;
   }
   .inc-item:hover, .inc-item.selected { border-color: var(--accent); background: #13203b; }
-  .evidence-box { background: var(--bg); border: 1px solid var(--border); border-radius: 9px; padding: 11px; font-family: var(--mono); font-size: 12px; white-space: pre-wrap; margin-top: 8px; }
 
-  /* Chat View */
-  .chat-wrap { display: flex; flex-direction: column; height: calc(100vh - 115px); }
-  .chat-status { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; flex-wrap: wrap; }
+  /* Runtime installed card */
+  .runtime-card {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 10px;
+    padding: 12px 14px; display: flex; flex-direction: column; gap: 8px;
+  }
+  .runtime-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+  .cmd-box {
+    background: #060a12; border: 1px solid var(--border); border-radius: 8px;
+    padding: 9px 11px; font-family: var(--mono); font-size: 11.5px; color: #7dd3fc;
+    overflow-x: auto; user-select: all;
+  }
+
+  /* Chat View (Redesigned Security Advisor Workspace) */
+  .chat-wrap { display: flex; flex-direction: column; height: calc(100vh - 110px); max-width: 1040px; margin: 0 auto; }
+  .chat-header {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 10px 14px; margin-bottom: 12px; flex-wrap: wrap;
+    background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius);
+  }
+  .chat-header-left { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .chat-header-actions { display: flex; align-items: center; gap: 8px; }
   .chat-log {
     flex: 1; overflow-y: auto; background: var(--bg-elev); border: 1px solid var(--border);
-    border-radius: var(--radius); padding: 14px; display: flex; flex-direction: column; gap: 10px;
+    border-radius: var(--radius); padding: 18px; display: flex; flex-direction: column; gap: 12px;
   }
-  .msg { max-width: 84%; padding: 10px 13px; border-radius: 11px; line-height: 1.48; white-space: pre-wrap; }
-  .msg.user { align-self: flex-end; background: rgba(56,189,248,0.18); border: 1px solid rgba(56,189,248,0.35); }
-  .msg.bot { align-self: flex-start; background: var(--bg-card); border: 1px solid var(--border); }
-  .msg .meta { font-size: 11px; color: var(--muted); margin-bottom: 4px; font-weight: 600; }
+  .chat-empty {
+    margin: auto; max-width: 640px; width: 100%; text-align: center;
+    display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 20px 10px;
+  }
+  .chat-empty img { width: 44px; height: 44px; object-fit: contain; filter: drop-shadow(0 2px 10px rgba(56,189,248,0.3)); }
+  .chat-empty h2 { font-size: 18px; font-weight: 700; color: #f8fafc; letter-spacing: 0.2px; }
+  .chat-empty p { font-size: 13px; color: var(--muted); line-height: 1.5; max-width: 500px; }
+  .starter-grid {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px;
+    width: 100%; margin-top: 10px; text-align: left;
+  }
+  @media (max-width: 720px) { .starter-grid { grid-template-columns: 1fr; } }
+  .starter-card {
+    background: var(--bg-card); border: 1px solid var(--border); border-radius: 10px;
+    padding: 11px 13px; cursor: pointer; transition: 0.14s;
+  }
+  .starter-card:hover { border-color: var(--accent); background: var(--bg-hover); }
+  .starter-card strong { display: block; font-size: 12.5px; color: #f1f5f9; margin-bottom: 3px; }
+  .starter-card span { font-size: 11.5px; color: var(--muted); }
+
+  .msg { max-width: 82%; padding: 11px 14px; border-radius: 12px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
+  .msg.user { align-self: flex-end; background: rgba(56,189,248,0.16); border: 1px solid rgba(56,189,248,0.35); color: #f8fafc; }
+  .msg.bot { align-self: flex-start; background: var(--bg-card); border: 1px solid var(--border); color: var(--text); }
+  .msg .meta { font-size: 11px; color: var(--muted); margin-bottom: 5px; font-weight: 600; display: flex; align-items: center; gap: 6px; }
   .proposal-card {
-    margin-top: 8px; padding: 10px; border-radius: 8px;
+    margin-top: 10px; padding: 10px 12px; border-radius: 8px;
     background: rgba(245,158,11,0.12); border: 1px solid rgba(245,158,11,0.4);
   }
-  .chat-form { display: flex; gap: 8px; margin-top: 10px; }
-  .chat-form input { flex: 1; }
-  .quick-prompts { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
-  .quick-chip {
-    font-size: 11.5px; padding: 4px 9px; border-radius: 999px; cursor: pointer;
-    background: var(--bg-card); border: 1px solid var(--border); color: var(--muted);
+  .chat-form {
+    display: flex; gap: 8px; margin-top: 12px; padding: 8px;
+    background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius);
   }
-  .quick-chip:hover { color: var(--text); border-color: var(--accent); }
+  .chat-form input { flex: 1; border: none; background: transparent; padding: 6px 8px; min-width: 0; }
+  .chat-form input:focus { outline: none; }
 
   .toast {
     position: fixed; right: 18px; bottom: 18px; padding: 10px 14px; border-radius: 9px;
@@ -254,7 +303,7 @@
     </button>
     <button class="nav-btn" data-tab="assistant">
       <span>Aurora-4B Chat</span>
-      <span class="pill-count" id="nav-llm">0 MB</span>
+      <span class="pill-count" id="nav-llm">Standby</span>
     </button>
     <button class="nav-btn" data-tab="system">
       <span>Models &amp; Health</span>
@@ -262,15 +311,11 @@
     </button>
 
     <div class="side-footer">
-      <div style="display:flex;justify-content:space-between;">
-        <span>Engine RAM</span>
-        <span class="mono" id="rss-label">-- / 200 MB</span>
-      </div>
-      <div class="rss-meter"><div class="rss-fill" id="rss-fill"></div></div>
-      <div style="display:flex;justify-content:space-between;">
+      <span class="conn-indicator">
+        <span class="dot idle" id="conn-dot"></span>
         <span id="conn-state">Connecting...</span>
-        <span class="mono" id="uptime-label">00:00:00</span>
-      </div>
+      </span>
+      <span class="mono" id="uptime-label">00:00:00</span>
     </div>
   </aside>
 
@@ -281,15 +326,19 @@
         <span class="chip" id="wl-chip">Workload: --</span>
         <span class="chip" id="modb-chip">File Monitor: --</span>
       </div>
-      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+      <div class="mode-wrap">
+        <span class="mode-label">Protection</span>
         <div class="mode-group">
-          <button class="mode-btn" data-mode="observe">OBSERVE</button>
-          <button class="mode-btn" data-mode="assist">ASSIST</button>
-          <button class="mode-btn" data-mode="auto">AUTO</button>
+          <button class="mode-btn" data-mode="observe" title="Monitor only: collect telemetry, detect anomalies, and log incidents without changing the system.">Monitor</button>
+          <button class="mode-btn" data-mode="assist" title="Assist mode: recommend reversible containment actions and wait for your explicit approval.">Assist</button>
+          <button class="mode-btn" data-mode="auto" title="Autonomous mode: automatically execute reversible containment for high-confidence corroborated threats.">Auto</button>
         </div>
       </div>
     </header>
-    <div class="warn-banner" id="warn-banner"></div>
+    <div class="warn-banner" id="warn-banner">
+      <span class="warn-text" id="warn-text"></span>
+      <button class="warn-dismiss" id="warn-dismiss-btn" title="Dismiss this notification">Dismiss</button>
+    </div>
 
     <main class="content">
       <!-- OVERVIEW -->
@@ -401,30 +450,21 @@
       <!-- AURORA-4B ASSISTANT -->
       <div class="view" id="view-assistant">
         <div class="chat-wrap">
-          <div class="chat-status">
-            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-              <span class="chip" id="chat-engine-chip">Engine: Standby (0 MB VRAM)</span>
-              <span class="chip" id="chat-vram-chip">Free VRAM: --</span>
+          <div class="chat-header">
+            <div class="chat-header-left">
+              <span class="chip"><span class="dot idle" id="chat-dot"></span><span id="chat-engine-chip">Aurora-4B · Standby</span></span>
+              <span class="chip mono" id="chat-vram-chip">Free VRAM: --</span>
             </div>
-            <div style="display:flex;gap:8px;">
-              <button class="btn sm" id="chat-unload-btn">Unload GPU (0 MB)</button>
-              <button class="btn sm" id="chat-clear-btn">Clear</button>
-            </div>
-          </div>
-          <div class="chat-log" id="chat-log">
-            <div class="msg bot">
-              <div class="meta">Aurora Assistant</div>
-              Ask about live telemetry, processes, alerts, or general Windows security concepts. Live host answers stay strictly grounded in telemetry, and GPU VRAM unloads to 0 MB as soon as you leave this tab or close Aurora.
+            <div class="chat-header-actions">
+              <button class="btn sm" id="chat-release-btn" title="Terminate the local GPU worker and reclaim all allocated VRAM" disabled>Release VRAM</button>
+              <button class="btn sm" id="chat-clear-btn">New Session</button>
             </div>
           </div>
-          <div class="quick-prompts">
-            <span class="quick-chip" onclick="sendQuick('Give me a quick status summary of my PC right now.')">System status</span>
-            <span class="quick-chip" onclick="sendQuick('Are there any active incidents or suspicious alerts?')">Active incidents</span>
-            <span class="quick-chip" onclick="sendQuick('What is lsass.exe and why is it protected?')">What is lsass.exe?</span>
-            <span class="quick-chip" onclick="sendQuick('Explain how Aurora OBSERVE, ASSIST, and AUTO modes differ.')">Explain modes</span>
-          </div>
+
+          <div class="chat-log" id="chat-log"></div>
+
           <form class="chat-form" id="chat-form">
-            <input class="input" id="chat-input" placeholder="Ask Aurora-4B anything about this PC or Windows security..." autocomplete="off" />
+            <input class="input" id="chat-input" placeholder="Message Aurora-4B — ask about this PC, active processes, incidents, or Windows security..." autocomplete="off" />
             <button class="btn primary" type="submit" id="chat-send">Send</button>
           </form>
         </div>
@@ -451,14 +491,8 @@
             <div class="card-hdr"><span>SHA-256 ML Model Registry</span></div>
             <div id="models-list"></div>
             <div style="margin-top:16px;">
-              <div class="card-hdr"><span>Local GPU LLM Runtime (Aurora-4B / Qwen GGUF)</span></div>
-              <div id="llm-status-box" style="margin-bottom:10px;color:var(--muted);font-size:12.5px;"></div>
-              <div style="display:flex;flex-direction:column;gap:8px;">
-                <input class="input" id="llm-server-src" placeholder="Path or HTTPS URL to CUDA llama-server.exe / .zip" />
-                <input class="input" id="llm-model-src" placeholder="Optional: local path or HTTPS URL to Aurora-4B GGUF" />
-                <input class="input" id="llm-model-name" placeholder="Model filename (e.g. Aurora-4B-Defender-Q4_K_M.gguf)" />
-                <button class="btn primary" id="llm-install-btn" style="align-self:flex-start;">Install &amp; SHA-256 Verify</button>
-              </div>
+              <div class="card-hdr"><span>Local GPU LLM Runtime</span></div>
+              <div id="llm-runtime-panel"></div>
             </div>
           </div>
         </div>
@@ -475,7 +509,10 @@ let activeTab = params.get("tab") || "overview";
 let latestState = null;
 let selectedIncidentId = null;
 let chatSessionOpen = false;
+let assistantOpening = false;
 let eventSource = null;
+let currentWarningMsg = "";
+let lastLlmPanelKey = "";
 
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
@@ -509,6 +546,10 @@ function fmtTime(iso) {
   const m = String(iso).match(/T(\d{2}:\d{2}:\d{2})/);
   return m ? m[1] : String(iso).slice(-8);
 }
+function fmtGb(mb) {
+  if (mb == null || isNaN(mb)) return "--";
+  return `${(Number(mb) / 1024).toFixed(1)} GB`;
+}
 
 function drawSpark(canvasId, values, color) {
   const cv = document.getElementById(canvasId);
@@ -534,14 +575,77 @@ function drawSpark(canvasId, values, color) {
   ctx.fill();
 }
 
+function renderChatEmptyState() {
+  const log = document.getElementById("chat-log");
+  log.innerHTML = `<div class="chat-empty" id="chat-empty">
+    <img src="/assets/logo.png" alt="Aurora" />
+    <h2>Aurora-4B Security Advisor</h2>
+    <p>Local GPU-accelerated analysis grounded in live endpoint telemetry. Model weights load on demand and release VRAM when idle or closed.</p>
+    <div class="starter-grid">
+      <div class="starter-card" onclick="sendQuick('Give me a concise summary of my system status and resource usage right now.')">
+        <strong>System &amp; Resource Summary</strong>
+        <span>CPU, RAM, GPU, VRAM, and active workload breakdown</span>
+      </div>
+      <div class="starter-card" onclick="sendQuick('Which processes are using the most CPU, RAM, and GPU right now?')">
+        <strong>Top Processes &amp; Usage</strong>
+        <span>Attribute live load across running Windows processes</span>
+      </div>
+      <div class="starter-card" onclick="sendQuick('Are there any active security incidents or recent alerts I should review?')">
+        <strong>Review Incidents &amp; Alerts</strong>
+        <span>Correlated findings, file changes, and recommendations</span>
+      </div>
+      <div class="starter-card" onclick="sendQuick('Explain what lsass.exe does and why Aurora protects it from containment.')">
+        <strong>Windows Security Reference</strong>
+        <span>Ask about system processes, protocols, or defense concepts</span>
+      </div>
+    </div>
+  </div>`;
+}
+
+function updateChatHeaderFromWorker(w) {
+  const dot = document.getElementById("chat-dot");
+  const chip = document.getElementById("chat-engine-chip");
+  const vramChip = document.getElementById("chat-vram-chip");
+  const relBtn = document.getElementById("chat-release-btn");
+  const navPill = document.getElementById("nav-llm");
+  const state = (w && w.state) || "unloaded";
+  const running = Boolean(w && w.running);
+
+  if (state === "starting") {
+    dot.className = "dot warn";
+    chip.textContent = "Aurora-4B · Loading into VRAM...";
+    relBtn.disabled = false;
+    navPill.textContent = "Loading";
+    navPill.className = "pill-count warn";
+  } else if (running) {
+    dot.className = "dot";
+    const usedLabel = w.vram_used_mb > 100 ? ` · ${fmtGb(w.vram_used_mb)} VRAM` : "";
+    chip.textContent = `Aurora-4B · GPU Active${usedLabel}`;
+    relBtn.disabled = false;
+    navPill.textContent = w.vram_used_mb > 100 ? fmtGb(w.vram_used_mb) : "Active";
+    navPill.className = "pill-count ok";
+  } else {
+    dot.className = "dot idle";
+    const reason = w && w.reason && state === "blocked" ? ` (${w.reason})` : "";
+    chip.textContent = `Aurora-4B · Standby${reason}`;
+    relBtn.disabled = true;
+    navPill.textContent = "Standby";
+    navPill.className = "pill-count";
+  }
+
+  vramChip.textContent = w && w.vram_free_mb != null
+    ? `Free VRAM: ${fmtGb(w.vram_free_mb)}`
+    : "No NVIDIA GPU detected";
+}
+
 function switchTab(tab) {
   if (activeTab === "assistant" && tab !== "assistant" && chatSessionOpen) {
-    unloadAssistant(true);
+    releaseVram(true);
   }
   activeTab = tab;
   document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
   document.querySelectorAll(".view").forEach(v => v.classList.toggle("active", v.id === "view-" + tab));
-  if (tab === "assistant" && !chatSessionOpen) {
+  if (tab === "assistant" && !chatSessionOpen && !assistantOpening) {
     openAssistant();
   }
   if (latestState) renderState(latestState);
@@ -549,37 +653,62 @@ function switchTab(tab) {
 document.querySelectorAll(".nav-btn").forEach(b => b.addEventListener("click", () => switchTab(b.dataset.tab)));
 
 async function openAssistant() {
+  if (assistantOpening) return;
+  assistantOpening = true;
   chatSessionOpen = true;
-  const chip = document.getElementById("chat-engine-chip");
-  chip.textContent = "Engine: Checking GPU VRAM...";
+  updateChatHeaderFromWorker({ state: "starting", running: false, vram_free_mb: latestState?.assistant?.vram_free_mb });
   try {
     const r = await apiPost("/api/assistant/open");
-    chip.textContent = r.allowed
-      ? `Engine: GPU (${r.worker?.model_name || "loaded"})`
-      : `Engine: Grounded (${r.reason})`;
+    if (r.worker) updateChatHeaderFromWorker(r.worker);
   } catch (err) {
-    chip.textContent = "Engine: Grounded fallback";
+    updateChatHeaderFromWorker({ state: "blocked", running: false, reason: err.message });
+  } finally {
+    assistantOpening = false;
   }
 }
-function unloadAssistant(silent = false) {
+
+async function releaseVram(silent = false) {
   chatSessionOpen = false;
-  if (navigator.sendBeacon && silent) {
+  const relBtn = document.getElementById("chat-release-btn");
+  if (silent && navigator.sendBeacon) {
     navigator.sendBeacon(`/api/assistant/close?token=${encodeURIComponent(TOKEN)}`, "{}");
+    updateChatHeaderFromWorker({ state: "unloaded", running: false, vram_free_mb: latestState?.assistant?.vram_free_mb });
     return;
   }
-  apiPost("/api/assistant/close").then(() => {
-    if (!silent) toast("GPU LLM unloaded (0 MB VRAM).");
-  }).catch(() => {});
+  relBtn.disabled = true;
+  relBtn.textContent = "Releasing...";
+  try {
+    const r = await apiPost("/api/assistant/close");
+    updateChatHeaderFromWorker(r.worker || { state: "unloaded", running: false });
+    if (!silent) toast("Model unloaded — GPU VRAM released.");
+  } catch (e) {
+    if (!silent) toast("Could not release VRAM: " + e.message);
+  } finally {
+    relBtn.textContent = "Release VRAM";
+  }
 }
-window.addEventListener("pagehide", () => { if (chatSessionOpen) unloadAssistant(true); });
+window.addEventListener("pagehide", () => { if (chatSessionOpen) releaseVram(true); });
 
 document.querySelectorAll(".mode-btn").forEach(btn => {
   btn.addEventListener("click", async () => {
+    const targetMode = btn.dataset.mode;
+    if (targetMode === "auto" && !confirm("Enable Autonomous mode? Aurora will automatically apply reversible containment for high-confidence corroborated threats.")) {
+      return;
+    }
     try {
-      const r = await apiPost("/api/mode", { mode: btn.dataset.mode });
-      toast(`Protection mode switched to ${r.mode}`);
+      const r = await apiPost("/api/mode", { mode: targetMode });
+      const labels = { OBSERVE: "Monitor", ASSIST: "Assist", AUTO: "Auto" };
+      toast(`Protection switched to ${labels[r.mode] || r.mode} mode.`);
     } catch (e) { toast("Mode switch failed: " + e.message); }
   });
+});
+
+document.getElementById("warn-dismiss-btn").addEventListener("click", async () => {
+  if (!currentWarningMsg) return;
+  const msg = currentWarningMsg;
+  document.getElementById("warn-banner").classList.remove("show");
+  currentWarningMsg = "";
+  try { await apiPost("/api/warnings/dismiss", { message: msg }); } catch (_) {}
 });
 
 async function dismissAllAlerts() {
@@ -590,7 +719,7 @@ async function dismissAllAlerts() {
 }
 
 async function setTag(tag) {
-  try { await apiPost("/api/tag", { tag }); toast(`Workload tag set to ${tag}`); }
+  try { await apiPost("/api/tag", { tag }); toast(`Workload override set to ${tag}`); }
   catch (e) { toast(e.message); }
 }
 async function actAction(kind, actionId) {
@@ -607,6 +736,8 @@ async function actAlert(kind, alertId) {
 }
 
 function appendChat(role, meta, text, proposals = []) {
+  const empty = document.getElementById("chat-empty");
+  if (empty) empty.remove();
   const log = document.getElementById("chat-log");
   const div = document.createElement("div");
   div.className = "msg " + role;
@@ -642,26 +773,29 @@ document.getElementById("chat-form").addEventListener("submit", async (e) => {
   const q = inp.value.trim();
   if (!q) return;
   inp.value = "";
+  chatSessionOpen = true;
   appendChat("user", "You", q);
   btn.disabled = true; btn.textContent = "Thinking...";
   try {
     const r = await apiPost("/api/assistant/ask", { question: q });
-    const badge = r.backend === "gpu" ? `Aurora-4B [GPU · ${r.latency_ms}ms]` : `Aurora [Grounded · ${r.latency_ms}ms]`;
+    if (r.worker) updateChatHeaderFromWorker(r.worker);
+    const sec = (Number(r.latency_ms || 0) / 1000).toFixed(1);
+    const badge = r.backend === "gpu"
+      ? `Aurora-4B · GPU · ${sec}s`
+      : `Aurora · Grounded Fallback${r.governor_reason ? " (" + r.governor_reason + ")" : ""}`;
     appendChat("bot", badge, r.text, r.proposals || []);
   } catch (err) {
-    appendChat("bot", "Aurora [Error]", err.message);
+    appendChat("bot", "Aurora · Error", err.message);
   } finally {
     btn.disabled = false; btn.textContent = "Send";
     inp.focus();
   }
 });
 
-document.getElementById("chat-unload-btn").addEventListener("click", () => unloadAssistant(false));
-document.getElementById("chat-clear-btn").addEventListener("click", () => {
-  document.getElementById("chat-log").innerHTML = "";
-});
+document.getElementById("chat-release-btn").addEventListener("click", () => releaseVram(false));
+document.getElementById("chat-clear-btn").addEventListener("click", () => renderChatEmptyState());
 
-document.getElementById("llm-install-btn").addEventListener("click", async () => {
+async function triggerLlmInstall() {
   try {
     const r = await apiPost("/api/llm/install", {
       server: document.getElementById("llm-server-src").value,
@@ -670,7 +804,7 @@ document.getElementById("llm-install-btn").addEventListener("click", async () =>
     });
     toast(r.message || "Install started");
   } catch (e) { toast(e.message); }
-});
+}
 
 document.getElementById("proc-filter").addEventListener("input", () => latestState && renderActivity(latestState));
 document.getElementById("alert-filter").addEventListener("input", () => latestState && renderActivity(latestState));
@@ -693,13 +827,8 @@ function renderState(s) {
   const def = s.defense || {};
   const snap = s.snapshot;
 
-  document.getElementById("machine-label").textContent = `${s.machine_id || "host"} · v2.0`;
+  document.getElementById("machine-label").textContent = `${s.machine_id || "host"}${s.elevated ? " · Admin" : ""}`;
   document.getElementById("uptime-label").textContent = fmtUptime(s.uptime_seconds);
-  document.getElementById("rss-label").textContent = `${s.aurora_rss_mb} / ${s.aurora_rss_budget_mb} MB`;
-  const rssPct = Math.min(100, (s.aurora_rss_mb / Math.max(s.aurora_rss_budget_mb, 1)) * 100);
-  const rssFill = document.getElementById("rss-fill");
-  rssFill.style.width = rssPct + "%";
-  rssFill.style.background = rssPct > 85 ? "var(--red)" : (rssPct > 65 ? "var(--amber)" : "var(--green)");
 
   const mode = (def.mode || "OBSERVE").toLowerCase();
   document.querySelectorAll(".mode-btn").forEach(b => {
@@ -718,20 +847,25 @@ function renderState(s) {
   navInc.textContent = incCount;
   navInc.className = "pill-count" + (incCount > 0 ? " crit" : "");
   document.getElementById("nav-alerts").textContent = (s.alerts || []).length;
-  document.getElementById("nav-llm").textContent = s.assistant?.running ? "GPU ON" : "0 MB";
   document.getElementById("nav-ml").textContent = def.ml_status?.state === "active" ? "ACTIVE" : "BASE";
+
+  if (!assistantOpening) {
+    updateChatHeaderFromWorker(s.assistant);
+  }
 
   const wb = document.getElementById("warn-banner");
   if (s.warnings && s.warnings.length) {
-    wb.textContent = s.warnings[s.warnings.length - 1];
+    currentWarningMsg = s.warnings[s.warnings.length - 1];
+    document.getElementById("warn-text").textContent = currentWarningMsg;
     wb.classList.add("show");
   } else {
+    currentWarningMsg = "";
     wb.classList.remove("show");
   }
 
   if (snap) {
     document.getElementById("cpu-val").textContent = `${snap.cpu_pct}%`;
-    document.getElementById("cpu-temp").textContent = snap.cpu_temp_c != null ? `${snap.cpu_temp_c.toFixed(1)}°C` : "Temp N/A";
+    document.getElementById("cpu-temp").textContent = snap.cpu_temp_c != null ? `${Number(snap.cpu_temp_c).toFixed(1)}°C` : "--";
     document.getElementById("cpu-sub").textContent = `${(snap.cpu_per_core || []).length} logical cores`;
     drawSpark("spark-cpu", s.history?.cpu || [], "#38bdf8");
 
@@ -757,7 +891,6 @@ function renderState(s) {
   if (activeTab === "overview") renderOverview(s);
   if (activeTab === "incidents") renderIncidents(s);
   if (activeTab === "activity") renderActivity(s);
-  if (activeTab === "assistant") renderAssistantMeta(s);
   if (activeTab === "system") renderSystem(s);
 }
 
@@ -851,7 +984,7 @@ function renderIncidents(s) {
       const rec = cur.recommended_response || {};
       const recText = rec.action_type && rec.action_type !== "none"
         ? `<strong>${esc(rec.action_type)}</strong> — ${esc(rec.reason || "")}`
-        : `Observe & inspect only — ${esc(rec.reason || "No automated containment required.")}`;
+        : `Observe &amp; inspect only — ${esc(rec.reason || "No automated containment required.")}`;
       const filesHtml = (cur.related_files || []).length
         ? `<div class="fact-box"><div class="fact-label">Related Files</div><div class="fact-val mono" style="font-size:12px;">${cur.related_files.map(esc).join("<br/>")}</div></div>`
         : "";
@@ -949,21 +1082,68 @@ function renderActivity(s) {
     : `<tr><td colspan="4" class="empty">No active alerts.</td></tr>`;
 }
 
-function renderAssistantMeta(s) {
-  const a = s.assistant || {};
-  document.getElementById("chat-engine-chip").textContent = a.running
-    ? `Engine: GPU (${a.model_name || "active"} · ${a.host_rss_mb || 0} MB RAM)`
-    : `Engine: Grounded (${a.reason || "0 MB VRAM"})`;
-  document.getElementById("chat-vram-chip").textContent = a.vram_free_mb != null
-    ? `Free VRAM: ${a.vram_free_mb} MB`
-    : "No NVIDIA GPU detected";
+function renderLlmRuntimePanel(llm) {
+  const job = llm.install_job || {};
+  const key = JSON.stringify([llm.installed, llm.verified, llm.model_name, llm.model_size_mb, llm.error, job.running, job.message, job.error]);
+  if (key === lastLlmPanelKey) return;
+  lastLlmPanelKey = key;
+
+  const panel = document.getElementById("llm-runtime-panel");
+  const installFormHtml = `
+    <div style="display:flex;flex-direction:column;gap:8px;margin-top:10px;">
+      <input class="input" id="llm-server-src" placeholder="Local path or HTTPS URL to llama-server.exe / .zip" />
+      <input class="input" id="llm-model-src" placeholder="Local path or HTTPS URL to Aurora-4B GGUF" />
+      <input class="input" id="llm-model-name" placeholder="Model filename (e.g. Aurora-4B-Defender-Q4_K_M.gguf)" />
+      <button class="btn primary" onclick="triggerLlmInstall()" style="align-self:flex-start;">Install &amp; SHA-256 Verify</button>
+    </div>`;
+
+  if (llm.installed && llm.verified) {
+    panel.innerHTML = `
+      <div class="runtime-card">
+        <div class="runtime-row">
+          <div>
+            <div style="font-weight:700;color:#f8fafc;">${esc(llm.model_name || "Aurora-4B")}</div>
+            <div style="font-size:12px;color:var(--muted);margin-top:2px;">${esc(llm.model_size_mb)} MB · On-demand GPU inference (Vulkan / CUDA)</div>
+          </div>
+          <span class="sev ok">SHA-256 VERIFIED</span>
+        </div>
+        <details class="raw-tech" style="margin-top:4px;">
+          <summary>Update or reinstall model runtime</summary>
+          ${installFormHtml}
+        </details>
+      </div>`;
+  } else if (llm.installed && llm.error === "Verifying SHA-256 integrity...") {
+    panel.innerHTML = `
+      <div class="runtime-card">
+        <div class="runtime-row">
+          <div>
+            <div style="font-weight:700;color:#f8fafc;">${esc(llm.model_name || "Aurora-4B")}</div>
+            <div style="font-size:12px;color:var(--muted);margin-top:2px;">${esc(llm.model_size_mb)} MB · Running background SHA-256 verification...</div>
+          </div>
+          <span class="sev info">VERIFYING</span>
+        </div>
+      </div>`;
+  } else {
+    const jobNote = job.message || job.error ? `<div style="font-size:12px;color:${job.error ? "#fca5a5" : "#7dd3fc"};">${esc(job.message || "")}${job.error ? " · " + esc(job.error) : ""}</div>` : "";
+    panel.innerHTML = `
+      <div class="runtime-card">
+        <div class="runtime-row">
+          <div style="font-weight:600;color:#f1f5f9;">Aurora-4B local runtime not installed</div>
+          <span class="sev warning">NOT INSTALLED</span>
+        </div>
+        <div style="font-size:12px;color:var(--muted);">Install via CLI or provide the runtime &amp; GGUF paths below:</div>
+        <div class="cmd-box">aurora llm install --server &lt;llama-server.zip&gt; --model &lt;Aurora-4B-Defender-Q4_K_M.gguf&gt;</div>
+        ${jobNote}
+        ${installFormHtml}
+      </div>`;
+  }
 }
 
 function renderSystem(s) {
   const friendlyNames = {
     collector: "Telemetry Collector",
     sensor_nvml: "NVIDIA GPU (NVML)",
-    sensor_lhm: "CPU Temp (LibreHardwareMonitor)",
+    sensor_lhm: "CPU Thermal Sensor",
     ml_engine: "ML Detection Engine",
     process_tracker: "Process Tracker",
     network_tracker: "Network Tracker",
@@ -976,22 +1156,43 @@ function renderSystem(s) {
   const rows = Object.entries(reg).map(([key, v]) => {
     const name = friendlyNames[key] || key;
     const rawState = (v.state || "unknown").toLowerCase();
+    const details = v.details || {};
     let badge = rawState.toUpperCase();
     let cls = "ok";
-    let detail = v.last_error || "Running normally";
+    let detail = v.last_error || "Operating normally";
 
-    if (key === "sensor_lhm" && rawState !== "healthy") {
-      badge = "OPTIONAL";
-      cls = "neutral";
-      detail = "Optional third-party tool not running — GPU temp works via NVML.";
-    } else if (key === "eventlog_monitor" && rawState !== "healthy") {
-      badge = "NEEDS ADMIN";
-      cls = "warning";
-      detail = "Run Aurora as Administrator to subscribe to Windows Security Event Logs.";
+    if (key === "sensor_lhm") {
+      if (rawState === "healthy" || rawState === "running") {
+        badge = "HEALTHY";
+        cls = "ok";
+        detail = details.driver === "windows_acpi_thermal"
+          ? `Windows ACPI Thermal Zone (${details.temp_c != null ? details.temp_c + "°C" : "active"})`
+          : "LibreHardwareMonitor active";
+      } else {
+        badge = "UNAVAILABLE";
+        cls = "neutral";
+        detail = "No CPU thermal sensor exposed (GPU temp active via NVML).";
+      }
+    } else if (key === "eventlog_monitor") {
+      if (rawState === "healthy" || rawState === "running") {
+        badge = "HEALTHY";
+        cls = "ok";
+        detail = `Active (${details.active_subscriptions || 0} Windows Security & System subscriptions)`;
+      } else if (!s.elevated) {
+        badge = "NEEDS ADMIN";
+        cls = "warning";
+        detail = "Launch Aurora as Administrator to activate Windows Security Event Log subscriptions.";
+      } else {
+        badge = rawState.toUpperCase();
+        cls = "warning";
+        detail = v.last_error || "Event Log subscription unavailable.";
+      }
     } else if (key === "llm_worker" && (rawState === "stopped" || rawState === "starting")) {
-      badge = "STANDBY";
-      cls = "neutral";
-      detail = "Unloaded (0 MB VRAM) — loads on demand when Aurora-4B Chat opens.";
+      badge = rawState === "starting" ? "LOADING" : "STANDBY";
+      cls = rawState === "starting" ? "info" : "neutral";
+      detail = rawState === "starting"
+        ? "Loading Aurora-4B into GPU VRAM..."
+        : "Unloaded (0 MB VRAM) — loads on demand in Aurora-4B Chat.";
     } else if (rawState === "healthy" || rawState === "running") {
       badge = "HEALTHY";
       cls = "ok";
@@ -1010,15 +1211,11 @@ function renderSystem(s) {
   const models = Object.entries(s.models || {});
   document.getElementById("models-list").innerHTML = models.length
     ? `<table><thead><tr><th>Model</th><th>Version</th><th>SHA-256</th></tr></thead><tbody>` +
-      models.map(([name, info]) => `<tr><td class="mono">${esc(name)}</td><td class="mono">${esc(info.active_version || "none")}</td><td><span class="sev ${info.verified ? "low" : "critical"}">${info.verified ? "VERIFIED" : "FAIL"}</span></td></tr>`).join("") +
+      models.map(([name, info]) => `<tr><td class="mono">${esc(name)}</td><td class="mono">${esc(info.active_version || "none")}</td><td><span class="sev ${info.verified ? "ok" : "critical"}">${info.verified ? "VERIFIED" : "FAIL"}</span></td></tr>`).join("") +
       `</tbody></table>`
     : `<div class="empty">No local ML models trained yet (run: aurora train).</div>`;
 
-  const llm = s.llm_install || {};
-  const job = llm.install_job || {};
-  document.getElementById("llm-status-box").innerHTML = llm.installed && llm.verified
-    ? `Installed &amp; SHA-256 verified: <strong class="mono">${esc(llm.model_name)}</strong> (${llm.model_size_mb} MB)`
-    : `Status: ${esc(llm.error || "Not installed")} ${job.message ? " · " + esc(job.message) : ""} ${job.error ? " · Error: " + esc(job.error) : ""}`;
+  renderLlmRuntimePanel(s.llm_install || {});
 }
 
 function connectStream() {
@@ -1026,13 +1223,16 @@ function connectStream() {
   eventSource = new EventSource(`/api/stream?token=${encodeURIComponent(TOKEN)}`);
   eventSource.addEventListener("state", (ev) => {
     document.getElementById("conn-state").textContent = "Live Stream";
+    document.getElementById("conn-dot").className = "dot";
     try { renderState(JSON.parse(ev.data)); } catch (_) {}
   });
   eventSource.onerror = () => {
     document.getElementById("conn-state").textContent = "Reconnecting...";
+    document.getElementById("conn-dot").className = "dot warn";
   };
 }
 
+renderChatEmptyState();
 switchTab(activeTab);
 connectStream();
 </script>

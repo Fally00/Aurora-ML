@@ -31,6 +31,7 @@ import psutil
 
 from Core.schema_v2 import SystemSnapshotV2
 from Data.collector_v2 import get_collector_health, get_gpu_vram_free_mb, get_sensor_health, set_workload_tag
+from Data.eventlog_monitor import _is_elevated
 from Data.storage import MetricsDB
 from aurora.assistant.installer import DEFAULT_MODEL_NAME, DEFAULT_MODEL_URL, LLMInstaller, LLMIntegrityError
 from aurora.assistant.policy import AssistantPolicy
@@ -88,6 +89,7 @@ class IPCConnectionInfo:
     token: str
     pid: int
     started_at: str
+    elevated: bool = False
 
     @property
     def base_url(self) -> str:
@@ -103,6 +105,7 @@ class IPCConnectionInfo:
             "token": self.token,
             "pid": self.pid,
             "started_at": self.started_at,
+            "elevated": self.elevated,
         }
 
     @classmethod
@@ -120,6 +123,7 @@ class IPCConnectionInfo:
                 token=str(raw["token"]),
                 pid=pid,
                 started_at=str(raw.get("started_at", "")),
+                elevated=bool(raw.get("elevated", False)),
             )
         except (OSError, ValueError, KeyError, TypeError):
             return None
@@ -158,6 +162,16 @@ class AuroraIPCServer:
         self._assistant_lock = threading.Lock()
         self._llm_install_lock = threading.Lock()
         self._llm_install_status: dict[str, Any] = {"running": False, "message": "", "error": None}
+        self._llm_status_lock = threading.Lock()
+        self._llm_status_cache: Optional[dict[str, Any]] = None
+        self._llm_manifest_sig: Optional[tuple[int, int]] = None
+        self._llm_verifying = False
+        self._models_cache_lock = threading.Lock()
+        self._models_cache: Optional[dict[str, Any]] = None
+        self._models_cache_ts: float = 0.0
+        self._dismissed_warnings_lock = threading.Lock()
+        self._dismissed_warnings: set[str] = set()
+        self._elevated = bool(_is_elevated())
         self._stop_event = threading.Event()
         self._httpd: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
@@ -195,6 +209,69 @@ class AuroraIPCServer:
             return True
         return False
 
+    def _manifest_signature(self) -> Optional[tuple[int, int]]:
+        manifest_path = Path(self.llm_dir) / "manifest.json"
+        try:
+            st = manifest_path.stat()
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def _get_cached_llm_status(self) -> dict[str, Any]:
+        """Return LLM install status immediately without blocking SSE on 2.4 GB SHA-256 hashing."""
+        sig = self._manifest_signature()
+        if sig is None:
+            with self._llm_status_lock:
+                self._llm_manifest_sig = None
+                self._llm_status_cache = None
+            return LLMInstaller(self.llm_dir).status(verify_hashes=False).to_dict()
+
+        should_verify = False
+        with self._llm_status_lock:
+            if self._llm_status_cache is not None and self._llm_manifest_sig == sig:
+                return dict(self._llm_status_cache)
+            if not self._llm_verifying:
+                self._llm_verifying = True
+                should_verify = True
+
+        if should_verify:
+            def _bg_verify(expected_sig: tuple[int, int]) -> None:
+                try:
+                    verified = LLMInstaller(self.llm_dir).status(verify_hashes=True).to_dict()
+                except Exception as exc:
+                    verified = {
+                        "installed": True,
+                        "verified": False,
+                        "llm_dir": str(self.llm_dir),
+                        "error": str(exc),
+                    }
+                with self._llm_status_lock:
+                    if self._manifest_signature() == expected_sig:
+                        self._llm_manifest_sig = expected_sig
+                        self._llm_status_cache = verified
+                    self._llm_verifying = False
+
+            threading.Thread(
+                target=_bg_verify,
+                args=(sig,),
+                name="aurora-llm-verify",
+                daemon=True,
+            ).start()
+
+        # Return instant (<1 ms) manifest + file-existence check while background SHA-256 finishes.
+        return LLMInstaller(self.llm_dir).status(verify_hashes=False).to_dict()
+
+    def _get_cached_models(self) -> dict[str, Any]:
+        now = time.monotonic()
+        with self._models_cache_lock:
+            if self._models_cache is not None and (now - self._models_cache_ts) < 5.0:
+                return dict(self._models_cache)
+        models = ModelRegistry(self.models_dir).list_models()
+        with self._models_cache_lock:
+            self._models_cache = models
+            self._models_cache_ts = now
+        return dict(models)
+
     def build_state_payload(self) -> dict[str, Any]:
         """Assemble full real-time dashboard state from in-memory cache + fast reads."""
         snap = self.cache.latest()
@@ -216,7 +293,7 @@ class AuroraIPCServer:
             a for a in self.storage.get_alerts(limit=120, include_dismissed=False)
             if not a.marked_normal
         ]
-        models = ModelRegistry(self.models_dir).list_models()
+        models = self._get_cached_models()
         reg_health = {k: v.to_dict() for k, v in get_health_registry().snapshot_all().items()}
         sensors = {k: v.to_dict() for k, v in get_sensor_health().items()}
         col_health = get_collector_health().to_dict()
@@ -231,13 +308,14 @@ class AuroraIPCServer:
                     "state": "unloaded",
                     "pid": None,
                     "host_rss_mb": 0.0,
+                    "vram_used_mb": 0.0,
                     "vram_free_mb": get_gpu_vram_free_mb(),
                     "model_name": None,
                     "reason": "standby (0 MB VRAM)",
                 }
             )
 
-        installer_status = LLMInstaller(self.llm_dir).status().to_dict()
+        installer_status = self._get_cached_llm_status()
         installer_status["policy"] = AssistantPolicy.load().to_dict()
 
         module_b = {
@@ -280,17 +358,22 @@ class AuroraIPCServer:
                 ],
             }
 
+        with self._dismissed_warnings_lock:
+            dismissed = set(self._dismissed_warnings)
+        active_warnings = [
+            w for w in self.warning_provider()
+            if "LibreHardwareMonitor not running" not in w and w not in dismissed
+        ]
+
         return {
             "server_time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "uptime_seconds": int(time.monotonic() - self.started_at_monotonic),
             "machine_id": self.machine_id,
+            "elevated": self._elevated,
             "aurora_rss_mb": rss_mb,
             "aurora_rss_budget_mb": AURORA_RSS_BUDGET_MB,
             "module_b": module_b,
-            "warnings": [
-                w for w in self.warning_provider()
-                if "LibreHardwareMonitor not running" not in w
-            ],
+            "warnings": active_warnings,
             "defense": {
                 "mode": dstate.mode if dstate else "OBSERVE",
                 "emergency_disabled": dstate.emergency_disabled if dstate else False,
@@ -399,6 +482,9 @@ class AuroraIPCServer:
                     expected_model_sha256=model_sha,
                     progress=_progress,
                 )
+                with self._llm_status_lock:
+                    self._llm_manifest_sig = None
+                    self._llm_status_cache = None
                 with self._llm_install_lock:
                     self._llm_install_status = {
                         "running": False,
@@ -480,7 +566,7 @@ class AuroraIPCServer:
                     return
 
                 if path == "/api/health":
-                    self._send_json({"ok": True, "pid": os.getpid()})
+                    self._send_json({"ok": True, "pid": os.getpid(), "elevated": ipc._elevated})
                     return
 
                 if path == "/api/state":
@@ -645,11 +731,36 @@ class AuroraIPCServer:
                         })
                         return
 
+                    if path == "/api/warnings/dismiss":
+                        msg = str(body.get("message", "")).strip()
+                        with ipc._dismissed_warnings_lock:
+                            if bool(body.get("all", False)) or not msg:
+                                for w in ipc.warning_provider():
+                                    ipc._dismissed_warnings.add(w)
+                            else:
+                                ipc._dismissed_warnings.add(msg)
+                        self._send_json({"ok": True})
+                        return
+
                     if path == "/api/assistant/close":
                         with ipc._assistant_lock:
                             asst = ipc._assistant
                         unloaded = asst.close_session() if asst is not None else False
-                        self._send_json({"ok": True, "unloaded": unloaded})
+                        worker_info = (
+                            asst.worker_telemetry().to_dict()
+                            if asst is not None
+                            else {
+                                "running": False,
+                                "state": "unloaded",
+                                "pid": None,
+                                "host_rss_mb": 0.0,
+                                "vram_used_mb": 0.0,
+                                "vram_free_mb": get_gpu_vram_free_mb(),
+                                "model_name": None,
+                                "reason": "released",
+                            }
+                        )
+                        self._send_json({"ok": True, "unloaded": unloaded, "worker": worker_info})
                         return
 
                     if path == "/api/llm/install":
@@ -680,6 +791,7 @@ class AuroraIPCServer:
             token=self.token,
             pid=os.getpid(),
             started_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            elevated=self._elevated,
         )
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.state_path.with_suffix(".json.tmp")

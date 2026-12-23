@@ -24,7 +24,7 @@ from scripts.verify_aurora_llm_dataset import verify_and_split_dataset, verify_r
 class TestAurora4BPolicyAndPrompt:
     def test_default_policy_targets_aurora_4b_vram_budget(self) -> None:
         pol = AssistantPolicy()
-        assert pol.min_free_vram_mb == 3800.0
+        assert pol.min_free_vram_mb == 3000.0
         assert pol.model_filename == "Aurora-4B-Defender-Q4_K_M.gguf"
         assert pol.gpu_only is True
         assert "gaming" in pol.blocked_workloads

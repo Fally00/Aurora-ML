@@ -128,3 +128,113 @@ class TestDesktopAssetsAndSlimCLI:
         code = "import sys, aurora_cli; print('textual' in sys.modules)"
         proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
         assert proc.stdout.strip() == "False"
+
+    def test_logging_stream_and_safe_rotator_never_recurse_on_permission_error(self, tmp_path: Path) -> None:
+        import contextlib
+        import logging
+        import aurora_cli
+
+        log_file = tmp_path / "aurora_test.log"
+        handler = aurora_cli._SafeRotatingFileHandler(str(log_file), maxBytes=64, backupCount=1, encoding="utf-8")
+        logger = logging.getLogger("aurora")
+        orig_handlers = list(logger.handlers)
+        logger.handlers = [handler]
+        try:
+            # Force PermissionError inside shouldRollover (exact Windows lock failure mode)
+            def _boom(_record):
+                raise PermissionError(13, "Permission denied")
+
+            handler.shouldRollover = _boom  # type: ignore[method-assign]
+            stream = aurora_cli._LoggingStream(logging.WARNING)
+            with contextlib.redirect_stderr(stream):
+                # Must NOT raise RecursionError or PermissionError!
+                stream.write("simulated collector warning line\n")
+                stream.flush()
+        finally:
+            handler.close()
+            logger.handlers = orig_handlers
+
+    def test_ipc_state_payload_never_blocks_on_llm_hash_verification(self, tmp_path: Path, monkeypatch) -> None:
+        import json
+        import time
+        from aurora.assistant.installer import LLMInstaller
+
+        llm_dir = tmp_path / "llm"
+        llm_dir.mkdir()
+        (llm_dir / "llama-server.exe").write_bytes(b"fake-bin")
+        (llm_dir / "model.gguf").write_bytes(b"fake-gguf")
+        manifest = {
+            "binary_file": "llama-server.exe",
+            "model_file": "model.gguf",
+            "files_sha256": {
+                "llama-server.exe": "0" * 64,
+                "model.gguf": "0" * 64,
+            },
+        }
+        (llm_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+        def _slow_verify(self_inst: LLMInstaller):
+            time.sleep(0.4)
+            return manifest
+
+        monkeypatch.setattr(LLMInstaller, "verify", _slow_verify)
+
+        db = MetricsDB(str(tmp_path / "metrics.db"))
+        ipc = AuroraIPCServer(db, llm_dir=str(llm_dir), state_path=tmp_path / "ipc.json")
+        try:
+            t0 = time.perf_counter()
+            first = ipc.build_state_payload()
+            elapsed = time.perf_counter() - t0
+            assert elapsed < 0.25, f"build_state_payload blocked on LLM verify ({elapsed:.2f}s)"
+            assert first["llm_install"]["installed"] is True
+
+            # Wait for background verification to complete and cache verified=True
+            deadline = time.monotonic() + 2.0
+            verified = False
+            while time.monotonic() < deadline:
+                if ipc.build_state_payload()["llm_install"]["verified"]:
+                    verified = True
+                    break
+                time.sleep(0.05)
+            assert verified is True
+        finally:
+            ipc.stop()
+            db.close_all()
+
+    def test_fast_windows_process_snapshot_and_cpu_deltas(self) -> None:
+        import os
+        from aurora.telemetry.win_procs import WinCpuDeltaTracker, snapshot_windows_processes
+
+        entries = snapshot_windows_processes()
+        if os.name != "nt":
+            assert entries is None
+            return
+        assert entries is not None and len(entries) > 5
+        pids = {e.pid for e in entries}
+        assert os.getpid() in pids
+        sampler = WinCpuDeltaTracker()
+        pcts1 = sampler.compute_cpu_percents(entries, logical_cpus=4)
+        pcts2 = sampler.compute_cpu_percents(entries, logical_cpus=4)
+        assert os.getpid() in pcts1 and os.getpid() in pcts2
+        assert all(0.0 <= v <= 100.0 for v in pcts2.values())
+
+    def test_warning_banner_dismissal_persists_across_state_ticks(self, tmp_path: Path) -> None:
+        db = MetricsDB(str(tmp_path / "warn_dismiss.db"))
+        warnings = ["Baseline drift observed on compile workload (full readable message)"]
+        ipc = AuroraIPCServer(
+            db,
+            state_path=tmp_path / "ipc_warn.json",
+            warning_provider=lambda: list(warnings),
+            llm_dir=str(tmp_path / "no_llm"),
+        )
+        info = ipc.start()
+        try:
+            client = AuroraIPCClient(info)
+            s1 = client.get("/api/state")
+            assert warnings[0] in s1["warnings"]
+            assert client.post("/api/warnings/dismiss", {"message": warnings[0]})["ok"] is True
+            s2 = client.get("/api/state")
+            assert warnings[0] not in s2["warnings"]
+        finally:
+            ipc.stop()
+            db.close_all()

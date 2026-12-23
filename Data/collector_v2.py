@@ -47,6 +47,10 @@ from config import (  # noqa: E402
 from Core.schema_v2 import SystemSnapshotV2, ProcessInfo  # noqa: E402
 from Data.storage import get_db  # noqa: E402
 from aurora.health import ComponentHealth, get_health_registry  # noqa: E402
+from aurora.telemetry.win_procs import WinCpuDeltaTracker, snapshot_windows_processes  # noqa: E402
+
+_WIN_CPU_SAMPLER = WinCpuDeltaTracker()
+_REAL_PROCESS_ITER = psutil.process_iter
 
 LOGGER = logging.getLogger(__name__)
 _COLLECTOR_HEALTH = get_health_registry().get("collector")
@@ -73,6 +77,10 @@ _nvml_warning_logged = False
 _lhm_handle = None
 _lhm_initialized = False
 _lhm_warning_logged = False
+_lhm_source: Optional[str] = None  # "lhm" | "acpi_thermal" | None
+_acpi_cache_temp: Optional[float] = None
+_acpi_cache_ts: float = 0.0
+_wmi_tls = threading.local()
 
 _workload_tag = "idle"
 _workload_tag_lock = threading.Lock()
@@ -230,32 +238,88 @@ def get_gpu_vram_free_mb() -> Optional[float]:
         return None
 
 
-# ── LibreHardwareMonitor (CPU Package Temp) ─────────────────────────────────
+# ── LibreHardwareMonitor + Windows ACPI Thermal Zone (CPU Temp) ─────────────
+
+def _ensure_com_initialized() -> None:
+    """Initialize COM on the calling thread so WMI queries work off the main thread."""
+    if getattr(_wmi_tls, "com_init", False):
+        return
+    try:
+        import pythoncom
+
+        pythoncom.CoInitialize()
+        _wmi_tls.com_init = True
+    except Exception:
+        pass
+
+
+def _read_acpi_thermal_c() -> Optional[float]:
+    """Read native Windows ACPI thermal zone temperature (no LHM or Admin needed)."""
+    global _acpi_cache_temp, _acpi_cache_ts
+    now = time.monotonic()
+    if _acpi_cache_temp is not None and (now - _acpi_cache_ts) < 3.0:
+        return _acpi_cache_temp
+    try:
+        _ensure_com_initialized()
+        import wmi
+
+        cim = getattr(_wmi_tls, "cimv2", None)
+        if cim is None:
+            cim = wmi.WMI(namespace="root\\cimv2")
+            _wmi_tls.cimv2 = cim
+        zones = cim.Win32_PerfFormattedData_Counters_ThermalZoneInformation()
+        temps_c: list[float] = []
+        for z in zones:
+            raw = getattr(z, "Temperature", None)
+            if raw is None:
+                continue
+            val_k = float(raw)
+            val_c = val_k - 273.15 if val_k > 150.0 else val_k
+            if 5.0 <= val_c <= 125.0:
+                temps_c.append(round(val_c, 1))
+        if temps_c:
+            _acpi_cache_temp = max(temps_c)
+            _acpi_cache_ts = now
+            return _acpi_cache_temp
+    except Exception as exc:
+        LOGGER.debug("Windows ACPI thermal zone read failed: %s", exc)
+    return None
+
 
 def _init_lhm() -> bool:
-    """Initialize LibreHardwareMonitor WMI. Returns True on success (Windows only)."""
-    global _lhm_handle, _lhm_initialized, _lhm_warning_logged
+    """Initialize CPU thermal sensor (LibreHardwareMonitor first, then Windows ACPI Thermal Zone)."""
+    global _lhm_handle, _lhm_initialized, _lhm_warning_logged, _lhm_source
     if platform.system() != "Windows":
         _warn_lhm_unavailable()
         _lhm_initialized = True
         return False
     if _lhm_initialized:
-        return _lhm_handle is not None
+        return _lhm_handle is not None or _lhm_source == "acpi_thermal"
     try:
+        _ensure_com_initialized()
         import wmi
         _lhm_handle = wmi.WMI(namespace="root\\LibreHardwareMonitor")
+        _lhm_source = "lhm"
         _lhm_initialized = True
-        _LHM_HEALTH.record_success()
+        _LHM_HEALTH.record_success(driver="librehardwaremonitor")
         return True
     except Exception as e:
-        LOGGER.debug("LibreHardwareMonitor initialization failed: %s", e)
-        _warn_lhm_unavailable()
-        _LHM_HEALTH.record_degraded(
-            "Optional: LibreHardwareMonitor not running (GPU temp active via NVML)",
-            recoverable=False,
-        )
+        LOGGER.debug("LibreHardwareMonitor unavailable (%s); trying Windows ACPI Thermal Zone", e)
+
+    acpi_temp = _read_acpi_thermal_c()
+    if acpi_temp is not None:
+        _lhm_source = "acpi_thermal"
         _lhm_initialized = True
-        return False
+        _LHM_HEALTH.record_success(driver="windows_acpi_thermal", temp_c=acpi_temp)
+        return True
+
+    _warn_lhm_unavailable()
+    _LHM_HEALTH.record_degraded(
+        "Optional: LibreHardwareMonitor not running (GPU temp active via NVML)",
+        recoverable=False,
+    )
+    _lhm_initialized = True
+    return False
 
 
 def _warn_lhm_unavailable() -> None:
@@ -266,9 +330,19 @@ def _warn_lhm_unavailable() -> None:
 
 
 def _get_cpu_package_temp_and_clocks() -> Tuple[Optional[float], List[float]]:
-    """Get CPU package temp and per-core clocks via LHM. Returns (temp_c, core_clocks_mhz)."""
+    """Get CPU package temp and per-core clocks via LHM or native Windows ACPI Thermal Zone."""
     global _lhm_warning_logged
-    if not _init_lhm() or _lhm_handle is None:
+    if not _init_lhm():
+        return None, []
+
+    if _lhm_handle is None and _lhm_source == "acpi_thermal":
+        temp_c = _read_acpi_thermal_c()
+        if temp_c is not None:
+            _LHM_HEALTH.record_success(driver="windows_acpi_thermal", temp_c=temp_c)
+            return temp_c, []
+        return None, []
+
+    if _lhm_handle is None:
         return None, []
 
     try:
@@ -286,7 +360,7 @@ def _get_cpu_package_temp_and_clocks() -> Tuple[Optional[float], List[float]]:
             _warn_lhm_unavailable()
             _LHM_HEALTH.record_degraded("No LHM CPU sensors returned", recoverable=True)
         else:
-            _LHM_HEALTH.record_success()
+            _LHM_HEALTH.record_success(driver="librehardwaremonitor")
         return package_temp, core_clocks
     except Exception as e:
         LOGGER.debug("LibreHardwareMonitor sensor read failed: %s", e)
@@ -299,8 +373,24 @@ def _get_cpu_package_temp_and_clocks() -> Tuple[Optional[float], List[float]]:
 
 def _get_top_cpu_processes(n: int = 5) -> List[ProcessInfo]:
     """Get top N processes by CPU, normalized to total logical CPU capacity."""
-    procs = []
+    procs: List[ProcessInfo] = []
     logical_cpus = max(psutil.cpu_count(logical=True) or 1, 1)
+    win_entries = snapshot_windows_processes() if psutil.process_iter is _REAL_PROCESS_ITER else None
+    if win_entries is not None:
+        cpu_pcts = _WIN_CPU_SAMPLER.compute_cpu_percents(win_entries, logical_cpus=logical_cpus)
+        for entry in win_entries:
+            if entry.pid == 0 or entry.name.casefold() == "system idle process":
+                continue
+            cpu_percent = cpu_pcts.get(entry.pid, 0.0)
+            if cpu_percent > 0:
+                procs.append(ProcessInfo(
+                    pid=entry.pid,
+                    name=entry.name,
+                    cpu_percent=min(cpu_percent, 100.0),
+                ))
+        procs.sort(key=lambda p: p.cpu_percent, reverse=True)
+        return procs[:n]
+
     for proc in psutil.process_iter(["pid", "name", "cpu_percent"]):
         try:
             info = proc.info
@@ -321,8 +411,16 @@ def _get_top_cpu_processes(n: int = 5) -> List[ProcessInfo]:
     return procs[:n]
 
 
+_DESKTOP_SHELL_GPU_PROCS = frozenset({
+    "dwm.exe", "explorer.exe", "searchhost.exe", "startmenuexperiencehost.exe",
+    "shellexperiencehost.exe", "shellhost.exe", "textinputhost.exe",
+    "crossdeviceresume.exe", "phoneexperiencehost.exe", "applicationframehost.exe",
+    "systemsettings.exe", "lockapp.exe", "widgets.exe",
+})
+
+
 def _get_top_gpu_processes(n: int = 5) -> List[ProcessInfo]:
-    """Get top N processes by GPU memory (via NVML)."""
+    """Get top N processes using the GPU (via NVML), prioritizing active compute/app workloads."""
     if not _init_nvml() or _nvml_handle is None:
         return []
 
@@ -331,24 +429,42 @@ def _get_top_gpu_processes(n: int = 5) -> List[ProcessInfo]:
         handle = nvml.nvmlDeviceGetHandleByIndex(0)
         compute_procs = nvml.nvmlDeviceGetComputeRunningProcesses(handle)
         graphics_procs = nvml.nvmlDeviceGetGraphicsRunningProcesses(handle)
-        all_procs = compute_procs + graphics_procs
 
-        procs = []
+        compute_pids = {p.pid for p in compute_procs}
+        by_pid: Dict[int, Optional[float]] = {}
+        for p in list(compute_procs) + list(graphics_procs):
+            raw_mem = getattr(p, "usedGpuMemory", None)
+            mem_mb = (
+                raw_mem / (1024 ** 2)
+                if isinstance(raw_mem, (int, float)) and 0 < raw_mem < (1024 ** 5)
+                else None
+            )
+            prev = by_pid.get(p.pid)
+            if p.pid not in by_pid or ((mem_mb or 0.0) > (prev or 0.0)):
+                by_pid[p.pid] = mem_mb
+
+        ranked: list[tuple[tuple[float, int, int, float], ProcessInfo]] = []
         logical_cpus = max(psutil.cpu_count(logical=True) or 1, 1)
-        for p in all_procs:
+        for pid, mem_mb in by_pid.items():
             try:
-                ps = psutil.Process(p.pid)
-                procs.append(ProcessInfo(
-                    pid=p.pid,
-                    name=ps.name(),
+                ps = psutil.Process(pid)
+                name = ps.name()
+                name_l = name.casefold()
+                rss_mb = ps.memory_info().rss / (1024 ** 2)
+                is_non_shell = 0 if name_l in _DESKTOP_SHELL_GPU_PROCS else 1
+                is_compute = 1 if (pid in compute_pids and is_non_shell) else 0
+                info = ProcessInfo(
+                    pid=pid,
+                    name=name,
                     cpu_percent=min(ps.cpu_percent() / logical_cpus, 100.0),
-                    gpu_memory_mb=p.usedGpuMemory / (1024 ** 2) if p.usedGpuMemory else 0.0,
-                ))
+                    gpu_memory_mb=mem_mb if mem_mb is not None else 0.0,
+                )
+                ranked.append(((mem_mb or 0.0, is_compute, is_non_shell, rss_mb), info))
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 continue
 
-        procs.sort(key=lambda p: p.gpu_memory_mb or 0, reverse=True)
-        return procs[:n]
+        ranked.sort(key=lambda item: item[0], reverse=True)
+        return [info for _, info in ranked[:n]]
     except Exception as exc:
         LOGGER.debug("NVML process enumeration failed: %s", exc)
         return []

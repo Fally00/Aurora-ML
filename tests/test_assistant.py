@@ -315,3 +315,81 @@ class TestProposalSafetyAndUiCliIntegration:
                 assert st["installed"] is False
         finally:
             db.close_all()
+
+    def test_concurrent_ensure_loaded_spawns_only_one_worker_and_releases_vram(self, tmp_path: Path) -> None:
+        import threading
+        import time
+
+        src = tmp_path / "src"
+        src.mkdir()
+        srv = src / "llama-server.exe"
+        mdl = src / "Aurora-4B-Defender-Q4_K_M.gguf"
+        srv.write_bytes(b"fake-server")
+        mdl.write_bytes(b"fake-model-weights")
+        installer = LLMInstaller(tmp_path / "llm")
+        installer.install(server_source=str(srv), model_source=str(mdl), model_filename=mdl.name)
+
+        spawned: list[list[str]] = []
+        vram = {"free": 6200.0}
+
+        class FakeProc:
+            def __init__(self) -> None:
+                self.pid = 999991
+                self._rc: int | None = None
+
+            def poll(self) -> int | None:
+                return self._rc
+
+            def terminate(self) -> None:
+                self._rc = 0
+                vram["free"] = 6200.0
+
+            def kill(self) -> None:
+                self._rc = -9
+                vram["free"] = 6200.0
+
+            def wait(self, timeout: float | None = None) -> int:
+                self._rc = 0
+                return 0
+
+        def fake_popen(cmd, **_kwargs):
+            spawned.append(list(cmd))
+            vram["free"] = 3300.0  # Simulate ~2.9 GB VRAM allocation
+            return FakeProc()
+
+        probe_calls = {"n": 0}
+
+        def slow_probe(_url: str, _key: str) -> bool:
+            probe_calls["n"] += 1
+            if probe_calls["n"] < 2:
+                time.sleep(0.15)
+                return False
+            return True
+
+        worker = LlamaWorkerManager(
+            installer=installer,
+            vram_free_provider=lambda: vram["free"],
+            popen_factory=fake_popen,
+            health_probe=slow_probe,
+        )
+
+        results = []
+        t1 = threading.Thread(target=lambda: results.append(worker.ensure_loaded(workload="idle")))
+        t2 = threading.Thread(target=lambda: results.append(worker.ensure_loaded(workload="idle")))
+        t1.start()
+        t2.start()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+
+        assert len(results) == 2 and all(r.allowed for r in results)
+        assert len(spawned) == 1, f"Expected single llama-server spawn, got {len(spawned)}"
+        cmd = spawned[0]
+        assert "--parallel" in cmd and cmd[cmd.index("--parallel") + 1] == "1"
+        assert "--cache-type-k" in cmd and cmd[cmd.index("--cache-type-k") + 1] == "q8_0"
+        assert "--flash-attn" in cmd and cmd[cmd.index("--flash-attn") + 1] == "on"
+
+        tel = worker.telemetry()
+        assert tel.running is True and tel.vram_used_mb == 2900.0
+        assert worker.unload(reason="user_release") is True
+        tel_after = worker.telemetry()
+        assert tel_after.running is False and tel_after.vram_used_mb == 0.0

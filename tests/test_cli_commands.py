@@ -177,6 +177,7 @@ def test_response_cli_mode_actions_approve_undo_panic_and_audit(tmp_path: Path, 
         with (
             patch("aurora_cli.get_db", return_value=db),
             patch("aurora_cli.ResponseEngine", return_value=resp),
+            patch("aurora_cli.AuroraIPCClient.discover", return_value=None),
         ):
             assert aurora_cli.main(["mode", "assist"]) == 0
             assert "ASSIST" in capsys.readouterr().out

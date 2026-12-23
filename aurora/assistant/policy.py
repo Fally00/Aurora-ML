@@ -20,7 +20,7 @@ class AssistantPolicy:
 
     enabled: bool = True
     gpu_only: bool = True
-    min_free_vram_mb: float = 3800.0
+    min_free_vram_mb: float = 3000.0
     blocked_workloads: tuple[str, ...] = ("gaming",)
     idle_unload_seconds: int = 300
     max_context_tokens: int = 3072
@@ -52,7 +52,7 @@ class AssistantPolicy:
             return cls(
                 enabled=bool(raw.get("enabled", True)),
                 gpu_only=bool(raw.get("gpu_only", True)),
-                min_free_vram_mb=max(512.0, float(raw.get("min_free_vram_mb", 3800.0))),
+                min_free_vram_mb=max(512.0, float(raw.get("min_free_vram_mb", 3000.0))),
                 blocked_workloads=blocked,
                 idle_unload_seconds=max(0, int(raw.get("idle_unload_seconds", 300))),
                 max_context_tokens=min(8192, max(512, int(raw.get("max_context_tokens", 3072)))),

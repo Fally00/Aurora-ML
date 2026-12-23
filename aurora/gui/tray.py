@@ -142,8 +142,14 @@ class WindowsTrayIcon:
         import win32gui
 
         icons: dict[str, Path] = {}
+        logo_src = _bundled_logo_path()
+        logo_mtime = logo_src.stat().st_mtime if logo_src is not None else 0.0
         for variant in ("normal", "warning", "critical", "brand"):
-            icons[variant] = generate_shield_icon(self._icon_dir / f"aurora_{variant}.ico", variant=variant)
+            ico_path = self._icon_dir / f"aurora_{variant}.ico"
+            if ico_path.exists() and ico_path.stat().st_size > 0 and ico_path.stat().st_mtime >= logo_mtime:
+                icons[variant] = ico_path
+            else:
+                icons[variant] = generate_shield_icon(ico_path, variant=variant)
 
         hicons: dict[str, int] = {}
         for variant, ico_path in icons.items():
