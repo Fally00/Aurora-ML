@@ -492,3 +492,56 @@ class TestProposalSafetyAndUiCliIntegration:
             worker.unload()
         finally:
             db.close_all()
+
+    def test_worker_refuses_elevated_exec_from_user_writable_dir(self, tmp_path: Path) -> None:
+        installer = _install_fake_llm(tmp_path)
+        mgr = LlamaWorkerManager(
+            installer=installer,
+            vram_free_provider=lambda: 6200.0,
+            popen_factory=lambda cmd, **_kw: _FakeWorkerProc(cmd),
+            health_probe=lambda _u, _k: True,
+        )
+        with (
+            patch("aurora.assistant.worker._is_elevated", return_value=True),
+            patch(
+                "aurora.assistant.worker.is_dir_safe_for_elevated_exec",
+                return_value=(False, "directory grants write access to non-admin user"),
+            ),
+        ):
+            dec = mgr.ensure_loaded(workload="idle")
+            assert dec.allowed is False
+            assert dec.backend == "grounded"
+            assert "Administrator" in dec.reason
+            assert mgr.is_running is False
+
+        with (
+            patch("aurora.assistant.worker._is_elevated", return_value=True),
+            patch("aurora.assistant.worker.is_dir_safe_for_elevated_exec", return_value=(True, "")),
+        ):
+            dec_ok = mgr.ensure_loaded(workload="idle")
+            assert dec_ok.allowed is True
+            mgr.unload()
+
+    def test_installer_stages_and_protects_existing_binary_on_hash_mismatch(self, tmp_path: Path) -> None:
+        from aurora.assistant.installer import DEFAULT_SERVER_SHA256
+
+        assert len(DEFAULT_SERVER_SHA256) == 64
+        installer = _install_fake_llm(tmp_path)
+        orig_bin = (tmp_path / "llm" / "llama-server.exe").read_bytes()
+
+        bad_src = tmp_path / "bad_src"
+        bad_src.mkdir()
+        bad_srv = bad_src / "llama-server.exe"
+        bad_mdl = bad_src / "model.gguf"
+        bad_srv.write_bytes(b"TAMPERED_BINARY")
+        bad_mdl.write_bytes(b"MODEL")
+
+        with pytest.raises(LLMIntegrityError, match="SHA-256 mismatch"):
+            installer.install(
+                server_source=str(bad_srv),
+                model_source=str(bad_mdl),
+                model_filename=bad_mdl.name,
+                expected_server_sha256="a" * 64,
+            )
+        # Previously verified binary MUST remain intact!
+        assert (tmp_path / "llm" / "llama-server.exe").read_bytes() == orig_bin

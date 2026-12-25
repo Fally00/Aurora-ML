@@ -238,3 +238,65 @@ class TestDesktopAssetsAndSlimCLI:
         finally:
             ipc.stop()
             db.close_all()
+
+    def test_ipc_state_serializes_action_records_and_blocks_custom_llm_urls(self, tmp_path: Path) -> None:
+        from aurora.response.actions import ActionRecord
+
+        db = MetricsDB(str(tmp_path / "ipc_actions.db"))
+        engine = DefenseEngine(
+            db,
+            mode="ASSIST",
+            models_dir=str(tmp_path / "models"),
+            profiles_path=str(tmp_path / "profiles.json"),
+        )
+        # Insert real pending & executed ActionRecord rows (exact regression for screen-recording freeze!)
+        rec_pending = ActionRecord(
+            incident_id="inc-001",
+            action_type="block_endpoint",
+            target={"remote_ip": "198.51.100.10", "endpoint": "198.51.100.10:443"},
+            justification="test pending",
+            mode="ASSIST",
+            status="pending",
+        )
+        rec_exec = ActionRecord(
+            incident_id="inc-002",
+            action_type="suspend_process",
+            target={"pid": 12345, "name": "demo.exe"},
+            justification="test exec",
+            mode="AUTO",
+            status="executed",
+            executed_at="2026-12-25T12:00:00+00:00",
+        )
+        engine.response._save_action(rec_pending)
+        engine.response._save_action(rec_exec)
+
+        ipc = AuroraIPCServer(
+            db,
+            defense_engine=engine,
+            state_path=tmp_path / "ipc_act.json",
+            models_dir=str(tmp_path / "models"),
+            llm_dir=str(tmp_path / "llm"),
+        )
+        info = ipc.start()
+        try:
+            client = AuroraIPCClient(info)
+            state = client.get("/api/state")
+            assert len(state["actions"]) == 2
+            by_id = {a["action_id"]: a for a in state["actions"]}
+            assert by_id[rec_pending.action_id]["timestamp"] == rec_pending.created_at
+            assert by_id[rec_pending.action_id]["reversible"] is True
+            assert by_id[rec_exec.action_id]["status"] == "executed"
+            assert "2026-12-25" in by_id[rec_exec.action_id]["result"]
+
+            # Custom URLs / paths / hashes MUST be rejected on the HTTP API
+            for bad_body in (
+                {"server": "https://evil.example/server.zip"},
+                {"model": "https://evil.example/model.gguf"},
+                {"model_sha256": "0" * 64},
+                {"server_sha256": "0" * 64},
+            ):
+                with pytest.raises(RuntimeError, match="CLI-only|disabled on the HTTP API"):
+                    client.post("/api/llm/install", bad_body)
+        finally:
+            ipc.stop()
+            db.close_all()

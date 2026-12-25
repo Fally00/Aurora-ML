@@ -82,6 +82,12 @@ class NetworkBehaviorAnalyzer:
             proc_name_l = proc_name.casefold()
             exe_path = proc.exe_path if proc else ""
             endpoint = f"{conn.remote_addr}:{conn.remote_port}"
+            proc_identity = {
+                "create_time": proc.create_time if proc else None,
+                "exe_sha256": proc.exe_sha256 if proc else None,
+                "parent_name": proc.parent_name if proc else "",
+                "ancestry": list(proc.ancestry) if proc else [],
+            }
 
             # 1. Scripting / LOLBin or unusual-path executable opening external connection
             if proc_name_l in _SUSPICIOUS_EGRESS_PROCS or is_unusual_exe_location(exe_path):
@@ -110,7 +116,7 @@ class NetworkBehaviorAnalyzer:
                         process_name=proc_name,
                         exe_path=exe_path or None,
                         remote_endpoint=endpoint,
-                        evidence=conn.to_dict(),
+                        evidence={**conn.to_dict(), **proc_identity},
                     )
                 )
 
@@ -132,7 +138,7 @@ class NetworkBehaviorAnalyzer:
                         process_name=proc_name,
                         exe_path=exe_path or None,
                         remote_endpoint=endpoint,
-                        evidence=conn.to_dict(),
+                        evidence={**conn.to_dict(), **proc_identity},
                     )
                 )
 
@@ -171,6 +177,7 @@ class NetworkBehaviorAnalyzer:
                                 "unique_external_ips": len(unique_ips),
                                 "sample_ips": sorted(unique_ips)[:10],
                                 "window_seconds": self._fanout_window,
+                                **proc_identity,
                             },
                         )
                     )
@@ -208,6 +215,7 @@ class NetworkBehaviorAnalyzer:
                                         "mean_interval_s": round(mean_dt, 2),
                                         "cv": round(cv, 3),
                                         "samples": len(intervals),
+                                        **proc_identity,
                                     },
                                 )
                             )

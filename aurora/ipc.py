@@ -35,11 +35,14 @@ from Data.eventlog_monitor import _is_elevated
 from Data.storage import MetricsDB
 from aurora.assistant.installer import (
     DEFAULT_MODEL_NAME,
+    DEFAULT_MODEL_SHA256,
     DEFAULT_MODEL_URL,
+    DEFAULT_SERVER_SHA256,
     DEFAULT_SERVER_URL,
     LLMInstaller,
     LLMIntegrityError,
 )
+from aurora.response.policy import ALLOWED_REVERSIBLE_ACTIONS
 from aurora.assistant.policy import AssistantPolicy
 from aurora.assistant.service import AssistantService
 from aurora.health import get_health_registry
@@ -424,11 +427,15 @@ class AuroraIPCServer:
                     "incident_id": a.incident_id,
                     "action_type": a.action_type,
                     "status": a.status,
-                    "timestamp": a.timestamp,
-                    "reversible": a.reversible,
+                    "timestamp": a.created_at,
+                    "created_at": a.created_at,
+                    "executed_at": a.executed_at,
+                    "reverted_at": a.reverted_at,
+                    "reversible": a.action_type in ALLOWED_REVERSIBLE_ACTIONS,
                     "target": dict(a.target),
                     "justification": a.justification,
-                    "result": a.result,
+                    "result": a.error or (f"Executed at {a.executed_at}" if a.executed_at else ""),
+                    "error": a.error,
                 }
                 for a in actions
             ],
@@ -459,11 +466,21 @@ class AuroraIPCServer:
         }
 
     def _start_llm_install_job(self, body: dict[str, Any]) -> dict[str, Any]:
-        server_src = str(body.get("server", "")).strip() or DEFAULT_SERVER_URL
-        model_src = str(body.get("model", "")).strip() or DEFAULT_MODEL_URL
-        model_name = str(body.get("model_name", "")).strip() or DEFAULT_MODEL_NAME
-        server_sha = str(body.get("server_sha256", "")).strip() or None
-        model_sha = str(body.get("model_sha256", "")).strip() or None
+        # Security boundary: custom URLs, local paths, and caller-supplied hashes are
+        # strictly CLI-only (`aurora-cli llm install`). The HTTP API only permits the
+        # built-in pinned Aurora-4B release with hardcoded SHA-256 verification.
+        forbidden_fields = ("server", "model", "model_name", "server_sha256", "model_sha256")
+        supplied = [k for k in forbidden_fields if str(body.get(k, "")).strip()]
+        if supplied:
+            raise ValueError(
+                f"Custom LLM parameters ({', '.join(supplied)}) are disabled on the HTTP API; "
+                "use CLI: aurora-cli llm install"
+            )
+        server_src = DEFAULT_SERVER_URL
+        model_src = DEFAULT_MODEL_URL
+        model_name = DEFAULT_MODEL_NAME
+        server_sha = DEFAULT_SERVER_SHA256
+        model_sha = DEFAULT_MODEL_SHA256
 
         with self._llm_install_lock:
             if self._llm_install_status.get("running"):

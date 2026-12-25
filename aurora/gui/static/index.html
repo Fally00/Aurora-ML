@@ -805,17 +805,6 @@ async function triggerDefaultLlmInstall() {
   } catch (e) { toast(e.message); }
 }
 
-async function triggerLlmInstall() {
-  try {
-    const r = await apiPost("/api/llm/install", {
-      server: document.getElementById("llm-server-src").value,
-      model: document.getElementById("llm-model-src").value,
-      model_name: document.getElementById("llm-model-name").value,
-    });
-    toast(r.message || "Install started");
-  } catch (e) { toast(e.message); }
-}
-
 document.getElementById("proc-filter").addEventListener("input", () => latestState && renderActivity(latestState));
 document.getElementById("alert-filter").addEventListener("input", () => latestState && renderActivity(latestState));
 document.getElementById("alert-sev").addEventListener("change", () => latestState && renderActivity(latestState));
@@ -1100,11 +1089,9 @@ function renderLlmRuntimePanel(llm) {
 
   const panel = document.getElementById("llm-runtime-panel");
   const installFormHtml = `
-    <div style="display:flex;flex-direction:column;gap:8px;margin-top:10px;">
-      <input class="input" id="llm-server-src" placeholder="Local path or HTTPS URL to llama-server.exe / .zip" />
-      <input class="input" id="llm-model-src" placeholder="Local path or HTTPS URL to Aurora-4B GGUF" />
-      <input class="input" id="llm-model-name" placeholder="Model filename (e.g. Aurora-4B-Defender-Q4_K_M.gguf)" />
-      <button class="btn primary" onclick="triggerLlmInstall()" style="align-self:flex-start;">Install &amp; SHA-256 Verify</button>
+    <div style="display:flex;flex-direction:column;gap:6px;margin-top:10px;">
+      <div style="font-size:12px;color:var(--muted);">Custom URLs/paths are CLI-only for security:</div>
+      <div class="cmd-box">aurora-cli llm install --model &lt;path-or-https-url.gguf&gt; --model-name &lt;Model.gguf&gt;</div>
     </div>`;
 
   if (llm.installed && llm.verified) {

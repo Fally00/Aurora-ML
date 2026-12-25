@@ -30,6 +30,8 @@ DEFAULT_SERVER_URL = (
     "https://github.com/ggml-org/llama.cpp/releases/download/b13661/"
     "llama-b13661-bin-win-vulkan-x64.zip"
 )
+# Pinned SHA-256 of extracted llama-server.exe from llama.cpp b13661 win-vulkan-x64.
+DEFAULT_SERVER_SHA256 = "f63c49cdf80d14944653ad94c4b763248334dbc70bf2e0fcadfb7482d6105a86"
 DEFAULT_SERVER_BINARY = "llama-server.exe"
 
 
@@ -176,54 +178,72 @@ class LLMInstaller:
         model_dest = self.llm_dir / Path(model_filename).name
         if expected_model_sha256 is None and model_source == DEFAULT_MODEL_URL:
             expected_model_sha256 = DEFAULT_MODEL_SHA256
+        if expected_server_sha256 is None and server_source == DEFAULT_SERVER_URL:
+            expected_server_sha256 = DEFAULT_SERVER_SHA256
 
-        # 1. Acquire llama-server.exe (direct file, local zip, or HTTPS zip/exe)
-        if server_source.startswith("https://"):
-            if server_source.lower().endswith(".zip"):
-                zip_tmp = self.llm_dir / "llama-server-bundle.zip"
-                _download_file(server_source, zip_tmp, progress=progress)
-                self._extract_server_zip(zip_tmp)
-                zip_tmp.unlink(missing_ok=True)
+        # Stage server binary + DLLs in a temporary directory first so an untrusted or
+        # tampered zip/binary can NEVER overwrite an existing verified runtime in llm_dir.
+        staging_dir = self.llm_dir / ".staging_install"
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        staged_bin = staging_dir / DEFAULT_SERVER_BINARY
+        try:
+            # 1. Acquire llama-server.exe (direct file, local zip, or HTTPS zip/exe)
+            if server_source.startswith("https://"):
+                if server_source.lower().endswith(".zip"):
+                    zip_tmp = staging_dir / "llama-server-bundle.zip"
+                    _download_file(server_source, zip_tmp, progress=progress)
+                    self._extract_server_zip(zip_tmp, dest_dir=staging_dir)
+                    zip_tmp.unlink(missing_ok=True)
+                else:
+                    _download_file(server_source, staged_bin, progress=progress)
             else:
-                _download_file(server_source, bin_dest, progress=progress)
-        else:
-            src_path = Path(server_source)
-            if not src_path.exists():
-                raise FileNotFoundError(f"Server source not found: {src_path}")
-            if src_path.suffix.lower() == ".zip":
-                self._extract_server_zip(src_path)
+                src_path = Path(server_source)
+                if not src_path.exists():
+                    raise FileNotFoundError(f"Server source not found: {src_path}")
+                if src_path.suffix.lower() == ".zip":
+                    self._extract_server_zip(src_path, dest_dir=staging_dir)
+                else:
+                    shutil.copy2(src_path, staged_bin)
+                    for dll in src_path.parent.glob("*.dll"):
+                        shutil.copy2(dll, staging_dir / dll.name)
+
+            if not staged_bin.exists():
+                raise FileNotFoundError(f"{DEFAULT_SERVER_BINARY} not found after extraction")
+
+            server_sha = _sha256_file(staged_bin)
+            if expected_server_sha256 and server_sha.lower() != expected_server_sha256.lower():
+                raise LLMIntegrityError(
+                    f"llama-server.exe SHA-256 mismatch: expected {expected_server_sha256}, got {server_sha}"
+                )
+
+            # Promote verified server binary & DLLs into llm_dir.
+            shutil.copy2(staged_bin, bin_dest)
+            for dll in sorted(staging_dir.glob("*.dll")):
+                shutil.copy2(dll, self.llm_dir / dll.name)
+        finally:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+
+        # 2. Acquire GGUF model (verify into temp file before replacing model_dest)
+        model_tmp = self.llm_dir / (model_dest.name + ".tmp")
+        try:
+            if model_source.startswith("https://"):
+                _download_file(model_source, model_tmp, progress=progress)
             else:
-                shutil.copy2(src_path, bin_dest)
-                # Copy sibling CUDA/GGML DLLs if installing from an unpacked folder.
-                for dll in src_path.parent.glob("*.dll"):
-                    shutil.copy2(dll, self.llm_dir / dll.name)
+                src_model = Path(model_source)
+                if not src_model.exists():
+                    raise FileNotFoundError(f"Model source not found: {src_model}")
+                shutil.copy2(src_model, model_tmp)
 
-        if not bin_dest.exists():
-            raise FileNotFoundError(f"{DEFAULT_SERVER_BINARY} not found after installation")
-
-        # 2. Acquire GGUF model
-        if model_source.startswith("https://"):
-            _download_file(model_source, model_dest, progress=progress)
-        else:
-            src_model = Path(model_source)
-            if not src_model.exists():
-                raise FileNotFoundError(f"Model source not found: {src_model}")
-            shutil.copy2(src_model, model_dest)
-
-        # 3. Hash and enforce any expected SHA-256 pins
-        server_sha = _sha256_file(bin_dest)
-        if expected_server_sha256 and server_sha.lower() != expected_server_sha256.lower():
-            bin_dest.unlink(missing_ok=True)
-            raise LLMIntegrityError(
-                f"llama-server.exe SHA-256 mismatch: expected {expected_server_sha256}, got {server_sha}"
-            )
-
-        model_sha = _sha256_file(model_dest)
-        if expected_model_sha256 and model_sha.lower() != expected_model_sha256.lower():
-            model_dest.unlink(missing_ok=True)
-            raise LLMIntegrityError(
-                f"{model_dest.name} SHA-256 mismatch: expected {expected_model_sha256}, got {model_sha}"
-            )
+            model_sha = _sha256_file(model_tmp)
+            if expected_model_sha256 and model_sha.lower() != expected_model_sha256.lower():
+                raise LLMIntegrityError(
+                    f"{model_dest.name} SHA-256 mismatch: expected {expected_model_sha256}, got {model_sha}"
+                )
+            os.replace(model_tmp, model_dest)
+        finally:
+            model_tmp.unlink(missing_ok=True)
 
         files_sha = {
             bin_dest.name: server_sha,
@@ -245,14 +265,16 @@ class LLMInstaller:
         os.replace(tmp, self.manifest_path)
         return manifest
 
-    def _extract_server_zip(self, zip_path: Path) -> None:
+    def _extract_server_zip(self, zip_path: Path, *, dest_dir: Optional[Path] = None) -> None:
+        target_dir = dest_dir or self.llm_dir
+        target_dir.mkdir(parents=True, exist_ok=True)
         with zipfile.ZipFile(zip_path, "r") as zf:
             for member in zf.infolist():
                 if member.is_dir():
                     continue
                 name = Path(member.filename).name
                 if name.lower() == DEFAULT_SERVER_BINARY or name.lower().endswith(".dll"):
-                    dest = self.llm_dir / name
+                    dest = target_dir / name
                     with zf.open(member) as src, dest.open("wb") as out:
                         shutil.copyfileobj(src, out)
 

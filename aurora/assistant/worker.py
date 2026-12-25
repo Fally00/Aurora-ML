@@ -20,6 +20,7 @@ from typing import Any, Callable, Optional
 import psutil
 
 from Data.collector_v2 import get_gpu_vram_free_mb
+from Data.eventlog_monitor import _is_elevated
 from aurora.assistant.installer import LLMInstaller, LLMIntegrityError
 from aurora.assistant.policy import AssistantGovernor, AssistantPolicy, GovernorDecision
 from aurora.health import HealthTracker, get_health_registry
@@ -27,6 +28,64 @@ from aurora.health import HealthTracker, get_health_registry
 LOGGER = logging.getLogger(__name__)
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL | re.IGNORECASE)
 _ORPHAN_THINK_RE = re.compile(r"</?think>\s*", re.IGNORECASE)
+_TRUSTED_ELEVATED_PRINCIPALS = frozenset({
+    "nt authority\\system",
+    "builtin\\administrators",
+    "nt service\\trustedinstaller",
+    "creator owner",
+})
+_WRITE_ACL_TOKENS = ("(f)", "(m)", "(w)", "(wd)", "(ad)", "(wa)", "(dc)")
+
+
+def is_dir_safe_for_elevated_exec(directory: os.PathLike[str] | str) -> tuple[bool, str]:
+    """Fail-closed Windows DACL check preventing Admin DLL-hijack from user-writable dirs.
+
+    Returns ``(True, "")`` when non-Windows or when only SYSTEM/Administrators/TrustedInstaller
+    hold write/modify/full-control permissions on ``directory``.
+    """
+    if os.name != "nt":
+        return True, ""
+    target = str(directory)
+    try:
+        proc = subprocess.run(
+            ["icacls", target],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"could not inspect ACLs on {target}: {exc}"
+    if proc.returncode != 0:
+        return False, f"icacls failed (exit {proc.returncode}) on {target}"
+
+    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    parsed_any = False
+    for line in lines:
+        lower = line.lower()
+        if lower.startswith("successfully processed") or lower.startswith("failed processing"):
+            continue
+        # Strip leading directory path on the first ACE line.
+        if lower.startswith(target.lower()):
+            ace = line[len(target):].strip()
+        else:
+            ace = line
+        if not ace or ":" not in ace:
+            continue
+        parsed_any = True
+        principal, perms = ace.split(":", 1)
+        principal_l = principal.strip().lower()
+        perms_l = perms.strip().lower()
+        # Strip inheritance flags like (OI)(CI)(I) and inspect effective rights.
+        has_write = any(tok in perms_l for tok in _WRITE_ACL_TOKENS)
+        if has_write and principal_l not in _TRUSTED_ELEVATED_PRINCIPALS:
+            return (
+                False,
+                f"directory {target} grants write access to non-admin principal {principal.strip()!r}",
+            )
+    if not parsed_any:
+        return False, f"no parseable ACL entries returned for {target}"
+    return True, ""
 
 
 class LLMContextOverflowError(RuntimeError):
@@ -293,6 +352,23 @@ class LlamaWorkerManager:
                     self._state = "blocked"
                     self._last_reason = decision.reason
                 return decision
+
+            # Security boundary: when Aurora runs as Administrator, refuse to spawn an
+            # external binary/DLLs from a directory writable by non-admin users (prevents
+            # local DLL-hijack privilege escalation).
+            if _is_elevated():
+                acl_ok, acl_reason = is_dir_safe_for_elevated_exec(self.installer.llm_dir)
+                if not acl_ok:
+                    msg = (
+                        "Refused to run LLM worker as Administrator from user-writable folder "
+                        f"({acl_reason}); run Aurora unelevated or lock down ACLs."
+                    )
+                    LOGGER.warning(msg)
+                    self._health.record_degraded(msg, recoverable=False)
+                    with self._lock:
+                        self._state = "blocked"
+                        self._last_reason = msg
+                    return GovernorDecision(False, "grounded", msg, free_vram)
 
             # Verify SHA-256 once per manifest before spawning binary & weights.
             try:

@@ -18,12 +18,23 @@ _FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
 OperatingMode = Literal["OBSERVE", "ASSIST", "AUTO"]
 VALID_MODES: frozenset[str] = frozenset({"OBSERVE", "ASSIST", "AUTO"})
 
-# Immutable set of critical Windows / security / system processes that Aurora
-# must NEVER suspend, modify, or touch under any mode.
-PROTECTED_PROCESS_NAMES: frozenset[str] = frozenset({
+# Kernel pseudo-processes and Aurora's own binaries — always protected by name.
+_ALWAYS_PROTECTED_NAMES: frozenset[str] = frozenset({
     "system",
     "system idle process",
     "registry",
+    "memory compression",
+    "ntoskrnl.exe",
+    "windefend",
+    "aurora.exe",
+    "aurora-cli.exe",
+    "llama-server.exe",
+})
+
+# Windows system/security executables protected when running from a verified OS path
+# (or fail-closed when exe_path is unavailable). User-path masquerades such as
+# `C:\Temp\svchost.exe` are intentionally NOT shielded by bare filename alone.
+_PATH_VERIFIED_SYSTEM_NAMES: frozenset[str] = frozenset({
     "smss.exe",
     "csrss.exe",
     "wininit.exe",
@@ -35,14 +46,12 @@ PROTECTED_PROCESS_NAMES: frozenset[str] = frozenset({
     "dwm.exe",
     "explorer.exe",
     "fontdrvhost.exe",
-    "memory compression",
     "spoolsv.exe",
     "msmpeng.exe",
     "nissrv.exe",
     "securityhealthservice.exe",
     "securityhealthsystray.exe",
     "smartscreen.exe",
-    "windefend",
     "audiodg.exe",
     "sihost.exe",
     "taskhostw.exe",
@@ -50,9 +59,10 @@ PROTECTED_PROCESS_NAMES: frozenset[str] = frozenset({
     "conhost.exe",
     "runtimebroker.exe",
     "searchindexer.exe",
-    "ntoskrnl.exe",
-    "aurora.exe",
 })
+
+# Backwards-compatible union of all protected Windows / Aurora process names.
+PROTECTED_PROCESS_NAMES: frozenset[str] = _ALWAYS_PROTECTED_NAMES | _PATH_VERIFIED_SYSTEM_NAMES
 
 # Path prefixes that must NEVER be quarantined or modified automatically.
 PROTECTED_PATH_PREFIXES: tuple[str, ...] = (
@@ -184,14 +194,19 @@ class SafetyPolicy:
         if pid is not None and (pid <= 4 or pid == self.own_pid):
             return True, f"PID {pid} is a protected system or Aurora self PID"
         name_l = name.strip().casefold()
-        if name_l in PROTECTED_PROCESS_NAMES:
-            return True, f"Process {name!r} is in the immutable protected Windows process list"
+        if name_l in _ALWAYS_PROTECTED_NAMES:
+            return True, f"Process {name!r} is in the immutable protected system/Aurora process list"
         if name_l in self.allowlisted_processes:
             return True, f"Process {name!r} is explicitly allowlisted"
         if exe_path:
             protected_path, reason = self.is_protected_path(exe_path)
             if protected_path:
                 return True, f"Process executable resides in protected path ({reason})"
+            # Path was provided and verified OUTSIDE protected OS/Aurora roots:
+            # do NOT shield a potential masquerade (e.g. C:\Temp\svchost.exe).
+            return False, ""
+        if name_l in _PATH_VERIFIED_SYSTEM_NAMES:
+            return True, f"Process {name!r} is a protected Windows system process (path unavailable; fail-closed)"
         return False, ""
 
     def is_protected_path(self, path: str) -> tuple[bool, str]:
@@ -358,19 +373,40 @@ class SafetyPolicy:
             passed.append("explicit_user_approval")
             return PolicyDecision("execute", action_type, "Explicitly approved by operator.", checks_passed=passed)
 
-        if len(incident.sources) < self.min_sources_for_auto:
-            failed.append(f"insufficient_sources:{len(incident.sources)}<{self.min_sources_for_auto}")
+        # Count ONLY independent concrete telemetry sources (exclude ML/baseline/temporal/proposals).
+        # This prevents a single sensor warning + its own temporal echo from crossing the AUTO gate.
+        concrete_sources = incident.non_statistical_sources()
+        if len(concrete_sources) < self.min_sources_for_auto:
+            failed.append(f"insufficient_sources:{len(concrete_sources)}<{self.min_sources_for_auto}")
             return PolicyDecision(
                 "require_approval",
                 action_type,
                 (
-                    f"AUTO abstained (needs >= {self.min_sources_for_auto} independent sources, "
-                    f"got {len(incident.sources)}); downgraded to operator approval."
+                    f"AUTO abstained (needs >= {self.min_sources_for_auto} independent non-statistical "
+                    f"sources, got {len(concrete_sources)}: {concrete_sources}); downgraded to operator approval."
                 ),
                 checks_passed=passed,
                 checks_failed=failed,
             )
         passed.append("multi_source_corroboration")
+
+        # Require verified process-instance create_time before autonomous suspension (prevents PID reuse).
+        if action_type == "suspend_process":
+            ct_val = target.get("create_time")
+            try:
+                has_ct = ct_val is not None and float(ct_val) > 0.0
+            except (TypeError, ValueError):
+                has_ct = False
+            if not has_ct:
+                failed.append("missing_process_create_time")
+                return PolicyDecision(
+                    "require_approval",
+                    action_type,
+                    "AUTO abstained (missing process create_time for PID-reuse verification); downgraded to operator approval.",
+                    checks_passed=passed,
+                    checks_failed=failed,
+                )
+            passed.append("process_create_time_present")
 
         if incident.confidence < self.auto_confidence_threshold:
             failed.append(f"below_auto_confidence:{incident.confidence:.2f}<{self.auto_confidence_threshold:.2f}")
@@ -389,6 +425,6 @@ class SafetyPolicy:
         return PolicyDecision(
             "execute",
             action_type,
-            f"AUTO policy satisfied ({len(incident.sources)} sources, confidence {incident.confidence:.2f}).",
+            f"AUTO policy satisfied ({len(concrete_sources)} independent sources, confidence {incident.confidence:.2f}).",
             checks_passed=passed,
         )

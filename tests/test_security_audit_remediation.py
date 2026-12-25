@@ -845,3 +845,122 @@ class TestRoundThreeFindings1Through4:
             assert reloaded.get_profile("idle").metrics["ram_pct"].ewma_mean < 42.0
         finally:
             db.close_all()
+
+    def test_auto_gate_excludes_temporal_and_requires_create_time(self) -> None:
+        from aurora.incidents import Incident
+        from aurora.response.policy import SafetyPolicy
+
+        policy = SafetyPolicy()
+        # Exact reproduction of live false-positive e15f1ad164ab:
+        # 1 real telemetry source ("network_behavior") + 1 statistical echo ("temporal") MUST NOT auto-execute!
+        inc_echo = Incident(
+            title="Correlated warning incident on python.exe (2 sources)",
+            severity="warning",
+            confidence=0.94,
+            sources=["network_behavior", "temporal"],
+            recommended_response={
+                "action_type": "suspend_process",
+                "target": {
+                    "pid": 39872,
+                    "name": "python.exe",
+                    "exe_path": r"C:\Users\dev\AppData\Local\Programs\Python\Python312\python.exe",
+                    "create_time": 1700000000.0,
+                },
+            },
+        )
+        assert inc_echo.non_statistical_sources() == ["network_behavior"]
+        dec = policy.evaluate(inc_echo, mode="AUTO")
+        assert dec.outcome == "require_approval"
+        assert "non-statistical" in dec.reason
+
+        # Even with 2 genuine independent sources, missing create_time MUST downgrade suspend_process!
+        inc_no_ct = Incident(
+            title="Corroborated threat missing create_time",
+            severity="critical",
+            confidence=0.92,
+            sources=["network_behavior", "process_behavior"],
+            recommended_response={
+                "action_type": "suspend_process",
+                "target": {
+                    "pid": 4444,
+                    "name": "evil.exe",
+                    "exe_path": r"C:\Users\dev\Downloads\evil.exe",
+                    "create_time": None,
+                },
+            },
+        )
+        dec_no_ct = policy.evaluate(inc_no_ct, mode="AUTO")
+        assert dec_no_ct.outcome == "require_approval"
+        assert "create_time" in dec_no_ct.reason
+
+        # 2 real sources + create_time + high confidence -> allowed!
+        inc_ok = Incident(
+            title="Corroborated threat with full identity",
+            severity="critical",
+            confidence=0.92,
+            sources=["network_behavior", "process_behavior"],
+            recommended_response={
+                "action_type": "suspend_process",
+                "target": {
+                    "pid": 4444,
+                    "name": "evil.exe",
+                    "exe_path": r"C:\Users\dev\Downloads\evil.exe",
+                    "create_time": 1700000000.0,
+                },
+            },
+        )
+        assert policy.evaluate(inc_ok, mode="AUTO").outcome == "execute"
+
+    def test_name_allowlist_protects_aurora_and_rejects_temp_masquerades(self) -> None:
+        from aurora.response.policy import SafetyPolicy
+
+        policy = SafetyPolicy()
+        # Aurora's own companion binaries are always protected
+        assert policy.is_protected_process(pid=9999, name="aurora-cli.exe")[0] is True
+        assert policy.is_protected_process(pid=9998, name="llama-server.exe")[0] is True
+        # Legitimate Windows binary under System32 is protected
+        assert policy.is_protected_process(pid=900, name="svchost.exe", exe_path=r"C:\Windows\System32\svchost.exe")[0] is True
+        # Path unavailable for a Windows system binary fails closed (protected)
+        assert policy.is_protected_process(pid=900, name="svchost.exe", exe_path="")[0] is True
+        # Masquerade in user-writable directory MUST NOT bypass containment!
+        assert policy.is_protected_process(pid=901, name="svchost.exe", exe_path=r"C:\Users\Public\svchost.exe")[0] is False
+        assert policy.is_protected_process(pid=902, name="explorer.exe", exe_path=r"C:\Users\dev\Temp\explorer.exe")[0] is False
+
+    def test_network_analyzer_populates_process_identity_fields(self) -> None:
+        from aurora.detect.network_analyzer import NetworkBehaviorAnalyzer
+        from aurora.telemetry.network_tracker import ConnectionRecord, NetworkEvent
+        from aurora.telemetry.process_tracker import ProcessRecord
+
+        analyzer = NetworkBehaviorAnalyzer()
+        proc = ProcessRecord(
+            pid=7777,
+            ppid=1234,
+            name="powershell.exe",
+            exe_path=r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            create_time=1766000000.5,
+            parent_name="winword.exe",
+            ancestry=("winword.exe", "powershell.exe"),
+            exe_sha256="deadbeef" * 8,
+        )
+        conn = ConnectionRecord(
+            pid=7777,
+            process_name="powershell.exe",
+            protocol="tcp",
+            local_addr="10.0.0.2",
+            local_port=50000,
+            remote_addr="203.0.113.10",
+            remote_port=4444,
+            status="ESTABLISHED",
+            first_seen=100.0,
+            last_seen=100.0,
+        )
+        sigs = analyzer.analyze(
+            active_connections=[conn],
+            network_events=[NetworkEvent(kind="opened", connection=conn, timestamp="2026-12-25T12:00:00Z")],
+            processes_by_pid={7777: proc},
+            workload="idle",
+        )
+        assert sigs
+        for sig in sigs:
+            assert sig.evidence.get("create_time") == 1766000000.5
+            assert sig.evidence.get("exe_sha256") == "deadbeef" * 8

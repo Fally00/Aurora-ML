@@ -294,7 +294,9 @@ Measured on a 24-logical-CPU Windows 11 laptop (**NVIDIA GeForce RTX 5050 Laptop
 Evaluated under strict leakage-free group splits (`Data/datasets/preprocessing_manifest.json`, 40k sampled rows per split, saved as SHA-256-verified JSON+NPZ):
 
 - **SWEAT Resource Classifier** (`cpu` / `disk` / `memory`, 476 unseen runs): `61.4%` test accuracy, `0.613` macro-F1 (val `58.5%` / `0.566`).
-- **CICIDS-2017 Network Intrusion** (strict capture-day separation): `89.3%` validation accuracy (`0.886` macro-F1, `99.9%` validation attack recall), dropping to `56.8%` on the unseen test day's attack profile — explicitly documented to illustrate real-world distribution shift rather than inflated random-split scores.
+- **CICIDS-2017 Network Intrusion** (strict capture-file group split, `Data/datasets/external_training_report.json`):
+  - **Validation** (`Friday-WorkingHours-Afternoon-PortScan`, 20k sample): `89.3%` accuracy, `0.886` macro-F1, `99.9%` attack recall, `75.0%` benign recall.
+  - **Test — failed / degenerate split** (`Thursday-WorkingHours-Afternoon-Infilteration`, 20k sample): **`0.0` attack recall**, **`0.0` attack precision**, **`0.362` macro-F1**, and **`56.8%` overall accuracy**. The deterministic filename-hash split placed the single infiltration capture file as the entire test set (`288,566` benign / **`36` attack = `0.012%`**). The model **caught zero attacks** in the test sample and **falsely flagged ~43.2% of benign traffic** (`benign` recall `56.8%`). This linear softmax model is **not** used in Aurora's live endpoint detection pipeline and is retained strictly as an honest offline benchmark artifact demonstrating both unseen-attack failure and the danger of unstratified group splits.
 
 ---
 

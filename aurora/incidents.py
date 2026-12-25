@@ -49,13 +49,14 @@ CREATE INDEX IF NOT EXISTS idx_incidents_severity ON incidents(severity, respons
 CREATE INDEX IF NOT EXISTS idx_incidents_dedupe ON incidents(dedupe_key, last_seen_epoch);
 """
 
-_STATISTICAL_ONLY_SOURCES = frozenset({
+STATISTICAL_ONLY_SOURCES = frozenset({
     "ml_anomaly",
     "baseline_deviation",
     "temporal",
     "assistant_proposal",
     "operator_manual",
 })
+_STATISTICAL_ONLY_SOURCES = STATISTICAL_ONLY_SOURCES
 
 
 def _utc_now() -> str:
@@ -96,9 +97,19 @@ class Incident:
     timestamp: str = field(default_factory=_utc_now)
     updated_at: str = field(default_factory=_utc_now)
 
+    def non_statistical_sources(self) -> list[str]:
+        """Return deduplicated independent concrete telemetry sources (excluding ML/temporal/proposals)."""
+        seen: set[str] = set()
+        result: list[str] = []
+        for src in self.sources:
+            if src not in STATISTICAL_ONLY_SOURCES and src not in seen:
+                seen.add(src)
+                result.append(src)
+        return result
+
     def has_non_ml_corroboration(self) -> bool:
         """Return True iff at least one concrete host/OS/process/file/network/log signal backs this incident."""
-        return any(src not in _STATISTICAL_ONLY_SOURCES for src in self.sources)
+        return bool(self.non_statistical_sources())
 
     def to_dict(self) -> dict[str, Any]:
         return {
