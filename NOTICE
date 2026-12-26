@@ -1,0 +1,13 @@
+Aurora-ML (Aurora Defender)
+Copyright 2026 Rayan Hisham (Fally00)
+
+This product includes software developed by Rayan Hisham (Fally00):
+https://github.com/Fally00/Aurora-ML
+
+Redistributions of this software or derivative works must retain this NOTICE
+file and attribution in accordance with Section 4(d) of the Apache License,
+Version 2.0.
+
+Companion model weights (`Aurora-4B-Defender-Q4_K_M.gguf`) distributed at
+https://huggingface.co/Fally00/Aurora-4B-Defender-GGUF are fine-tuned from
+Qwen/Qwen3-4B and licensed under the Apache License, Version 2.0.

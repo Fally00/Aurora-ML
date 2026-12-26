@@ -7,6 +7,7 @@ name = "aurora-ml"
 version = "2.1.0"
 description = "Local, workload-aware, ML-driven Windows endpoint defense platform"
 readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.12"
 dependencies = [
     "numpy==1.26.4",

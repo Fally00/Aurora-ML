@@ -13,6 +13,7 @@
 ![Tests](https://img.shields.io/badge/Tests-220%20Passed-10b981?style=flat-square)
 ![Default Mode](https://img.shields.io/badge/Default%20Posture-OBSERVE%20(Safe)-0f172a?style=flat-square)
 ![ML Runtime](https://img.shields.io/badge/ML%20Runtime-Pure%20NumPy%20%7C%20Zero%20Pickle-6366f1?style=flat-square)
+[![License](https://img.shields.io/badge/License-Apache--2.0-0ea5e9?style=flat-square)](LICENSE)
 
 <br />
 
@@ -349,3 +350,11 @@ Evaluated under strict leakage-free group splits (`Data/datasets/preprocessing_m
 - **User-Space Scope:** Aurora operates strictly in user space via `psutil`, `watchdog`, NVML, WMI, and Windows Event Log subscriptions (no kernel driver / ETW). Sub-second transient processes between poll ticks require Event Log (`4688`) or file-watcher corroboration.
 - **Pre-Production Hardware Validation:** Keep `OBSERVE` as your default posture on daily-driver machines until long-horizon multi-workload soak testing, elevated live `netsh` / Event Log verification, and isolated VM adversarial testing are completed.
 - **Git History Hygiene:** Legacy `.pkl` binaries are removed and blocked by CI; purging them from historical Git commits requires a coordinated `git filter-repo` rewrite by the repository owner.
+
+---
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE) — **Copyright 2026 Rayan Hisham (Fally00)**. See [NOTICE](NOTICE) for attribution requirements.
+
+Anyone who uses, modifies, or redistributes Aurora-ML must retain the copyright notice, `LICENSE`, and `NOTICE` file, and clearly mark modified files. The companion **Aurora-4B** weights on [Hugging Face](https://huggingface.co/Fally00/Aurora-4B-Defender-GGUF) are likewise licensed under Apache-2.0.
