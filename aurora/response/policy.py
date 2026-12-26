@@ -8,9 +8,10 @@ import os
 import stat
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, Mapping, Optional
+from typing import Any, Callable, Literal, Mapping, Optional
 
 from aurora.incidents import Incident
+from aurora.response.authenticode import SignatureInfo, verify_authenticode
 from config import DATA_DIR, ROOT_DIR
 
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
@@ -156,6 +157,7 @@ class SafetyPolicy:
         allowlisted_paths: Optional[set[str]] = None,
         allowlisted_ips: Optional[set[str]] = None,
         own_pid: Optional[int] = None,
+        signature_checker: Callable[[str], SignatureInfo] = verify_authenticode,
     ) -> None:
         self.auto_confidence_threshold = auto_confidence_threshold
         self.assist_confidence_threshold = assist_confidence_threshold
@@ -164,6 +166,7 @@ class SafetyPolicy:
         self.allowlisted_paths = {self._norm(p) for p in (allowlisted_paths or set())}
         self.allowlisted_ips = set(allowlisted_ips or set())
         self.own_pid = os.getpid() if own_pid is None else own_pid
+        self._signature_checker = signature_checker
         self._protected_prefixes = _dynamic_protected_prefixes()
         self._protected_roots = (
             self._norm(ROOT_DIR),
@@ -407,6 +410,23 @@ class SafetyPolicy:
                     checks_failed=failed,
                 )
             passed.append("process_create_time_present")
+
+        # Never auto-suspend or auto-quarantine a validly Authenticode-signed binary
+        # without explicit human review (prevents false positives on legitimate Windows/vendor apps).
+        if action_type in {"suspend_process", "quarantine_file"}:
+            sig_path = str(target.get("exe_path") if action_type == "suspend_process" else target.get("path", "")).strip()
+            if sig_path:
+                sig_info = self._signature_checker(sig_path)
+                if sig_info.signed_valid:
+                    failed.append("signed_binary_requires_approval")
+                    return PolicyDecision(
+                        "require_approval",
+                        action_type,
+                        f"AUTO abstained (target {sig_path!r} has a valid Authenticode signature); downgraded to operator approval.",
+                        checks_passed=passed,
+                        checks_failed=failed,
+                    )
+                passed.append(f"signature_checked:{sig_info.status}")
 
         if incident.confidence < self.auto_confidence_threshold:
             failed.append(f"below_auto_confidence:{incident.confidence:.2f}<{self.auto_confidence_threshold:.2f}")

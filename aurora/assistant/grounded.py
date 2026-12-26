@@ -58,6 +58,20 @@ class GroundedAssistant:
                 governor_reason=governor_reason,
             )
 
+        # 0b. Dedicated read-only system status queries (startup, ports, adapters, volumes, services, firewall, audit, battery)
+        extra_status = self._ctx.query_status_topics(question)
+        if extra_status:
+            parts = []
+            for topic, payload in extra_status.items():
+                parts.append(f"[{topic}] {payload}")
+            return AssistantReply(
+                text="Live read-only system status:\n" + "\n".join(parts),
+                backend="grounded",
+                proposals=[],
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                governor_reason=governor_reason,
+            )
+
         # 1. Incident / threat / malicious / remove / quarantine / fix queries
         if any(k in q for k in ("incident", "suspicious", "malicious", "threat", "remove", "quarantine", "fix", "virus", "malware", "warning", "alert")):
             text, proposals = self._answer_incidents_and_alerts(data, ask_fix=any(k in q for k in ("remove", "quarantine", "fix", "block", "suspend", "stop")))

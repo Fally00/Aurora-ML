@@ -12,6 +12,7 @@ import psutil
 from Core.alerts import Alert
 from Core.schema_v2 import SystemSnapshotV2
 from Data.storage import MetricsDB
+from aurora.assistant.status_tools import SystemStatusToolkit, detect_status_topics
 from aurora.incidents import Incident, IncidentManager
 from aurora.ml.registry import ModelRegistry
 from aurora.response.audit import AuditLog
@@ -67,6 +68,9 @@ _HOST_TELEMETRY_RE = re.compile(
     r"event\s*log|file\s*monitor|baseline|anomaly|anomalies|workload|"
     r"observe\s+mode|assist\s+mode|auto\s+mode|panic\s+mode|protection\s+mode|"
     r"status|health|sensor|sensors|ml\s+model|model\s+registry|firewall|outbound|"
+    r"startup|autorun|boot\s+apps?|run\s+keys?|persistence|listening|open\s+ports?|"
+    r"adapters?|wifi|wi-fi|ethernet|ip\s+address|volumes?|drives?|partitions?|free\s+space|"
+    r"services?|defender|antivirus|battery|charging|uptime|boot\s+time|"
     r"my\s+(?:pc|computer|machine|laptop|system|rig|gpu|cpu|ram|disk|network)|"
     r"this\s+(?:pc|computer|machine|laptop|system)|"
     r"right\s+now|currently\s+running|what(?:'s|s|\s+is)\s+running|"
@@ -114,6 +118,7 @@ class SafeContextBuilder:
         self.machine_id = machine_id
         self.models_dir = models_dir
         self.audit_log_path = audit_log_path
+        self.status_toolkit = SystemStatusToolkit()
 
     @staticmethod
     def _top_ram_processes(limit: int = 5) -> list[dict[str, Any]]:
@@ -331,11 +336,28 @@ class SafeContextBuilder:
             "recent_alerts_count": len(data.get("recent_alerts") or []),
         }
 
-    def render_prompt_block(self, *, max_chars: int = 4200, compact: bool = False) -> str:
+    def render_prompt_block(
+        self,
+        *,
+        max_chars: int = 4200,
+        compact: bool = False,
+        status_topics: Optional[list[str]] = None,
+    ) -> str:
         """Render the delimited untrusted-telemetry JSON block within a strict char budget."""
         data = self.build_dict()
+        if status_topics:
+            extra = self.status_toolkit.query(
+                status_topics,
+                audit_log_path=self.audit_log_path,
+                defense_engine=self.defense_engine,
+            )
+            if extra:
+                data["requested_system_status"] = extra
         if compact:
-            data = self._compact_payload(data)
+            compacted = self._compact_payload(data)
+            if "requested_system_status" in data:
+                compacted["requested_system_status"] = data["requested_system_status"]
+            data = compacted
 
         def _dump(obj: dict[str, Any]) -> str:
             return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
@@ -343,6 +365,7 @@ class SafeContextBuilder:
         payload = _dump(data)
         if not compact and len(payload) > max_chars:
             # Progressive pruning so telemetry never blows past llama-server's n_ctx.
+            # Preserve requested_system_status when the user explicitly asked for it.
             pruned = dict(data)
             pruned.pop("recent_audit", None)
             payload = _dump(pruned)
@@ -366,12 +389,27 @@ class SafeContextBuilder:
                 ]
                 payload = _dump(pruned)
             if len(payload) > max_chars:
-                pruned = self._compact_payload(data)
+                compacted = self._compact_payload(data)
+                if "requested_system_status" in data:
+                    compacted["requested_system_status"] = data["requested_system_status"]
+                pruned = compacted
                 payload = _dump(pruned)
             if len(payload) > max_chars:
                 # Ultimate safety floor: strip lists so JSON remains valid and bounded.
                 pruned["incidents"] = []
+                pruned.pop("requested_system_status", None)
                 payload = _dump(pruned)
 
         safe_payload = _TAG_ESCAPE_RE.sub("[redacted-tag]", payload)
         return f"<UNTRUSTED_TELEMETRY>\n{safe_payload}\n</UNTRUSTED_TELEMETRY>"
+
+    def query_status_topics(self, question: str) -> dict[str, Any]:
+        """Convenience read-only helper used by GroundedAssistant when GPU LLM is offline."""
+        topics = detect_status_topics(question)
+        if not topics:
+            return {}
+        return self.status_toolkit.query(
+            topics,
+            audit_log_path=self.audit_log_path,
+            defense_engine=self.defense_engine,
+        )

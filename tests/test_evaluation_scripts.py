@@ -24,6 +24,9 @@ def test_network_labels_are_normalized():
     assert classify_network_label("DoS Hulk") == ("attack", "dos")
     assert classify_network_label("FTP-Patator") == ("attack", "brute_force")
     assert classify_network_label("PortScan") == ("attack", "port_scan")
+    assert classify_network_label("nan") is None
+    assert classify_network_label("") is None
+    assert classify_network_label("UNKNOWN_GARBAGE") is None
 
 
 def test_small_group_sets_do_not_create_empty_validation_splits():

@@ -3,7 +3,7 @@
 
 #define MyAppName "Aurora Defender"
 #ifndef MyAppVersion
-  #define MyAppVersion "2.0.1"
+  #define MyAppVersion "2.1.0"
 #endif
 #define MyAppPublisher "Aurora-ML"
 #define MyAppExeName "Aurora.exe"

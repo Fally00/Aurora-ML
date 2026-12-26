@@ -2,6 +2,19 @@
 
 All notable changes to **Aurora-ML** are documented in this file.
 
+## [2.1.0] - 2026-12-26
+
+### Security & Reliability (Phase 1)
+- **Fixed IPC `ActionRecord` crash (`aurora/ipc.py`):** Fixed `timestamp`, `reversible`, and `result` field mismatches in `build_state_payload()` that froze the Desktop UI on `Starting / Reconnecting...` whenever `response_actions` contained rows.
+- **Locked down `/api/llm/install` & pinned `llama-server.exe` SHA-256:** Custom URLs/paths/hashes are now CLI-only (`aurora-cli llm install`), and downloads are staged & verified before replacing existing files.
+- **Admin DLL-hijack protection (`aurora/assistant/worker.py`):** Fail-closed Windows DACL inspection refuses to launch `llama-server.exe` as Administrator from user-writable folders.
+- **Hardened `AUTO` gate & process allowlist:** Only independent non-statistical telemetry sources count toward `min_sources_for_auto` (preventing `network_behavior + temporal` echoes from auto-suspending processes); `NetworkBehaviorAnalyzer` now attaches `create_time`/`exe_sha256` and `AUTO` requires `create_time` for `suspend_process`; added `aurora-cli.exe` and `llama-server.exe` to protected binaries; scoped system filename allowlists to verified OS paths so user-path masquerades cannot evade containment.
+
+### Capabilities & ML Hygiene (Phase 2)
+- **Read-only system status tools for Aurora-4B (`aurora/assistant/status_tools.py`):** Ask about startup/persistence (`HKCU`/`HKLM` Run keys + Startup folder), listening TCP ports, network adapters, disk volumes, core Windows services, firewall/Defender status, battery/uptime, and sensor health/audit-chain integrity — cached, bounded, and zero-shell.
+- **Authenticode & AUTO blast-radius guards:** Added cached Windows `WinVerifyTrust` verification (`aurora/response/authenticode.py`) so validly signed binaries downgrade from `AUTO` to operator approval; added rolling rate limit (`2` auto actions per `600s`) and failure/revert circuit breaker (`3` consecutive auto failures/reverts trip emergency disable).
+- **Fixed CICIDS-2017 `'nan'` corruption & split (`scripts/preprocess_datasets.py`, `scripts/train_external_models.py`):** Dropped `288,602` corrupted `'nan'` rows previously mislabeled as `"attack"` and switched to balanced unseen-day holdouts (`Tuesday-WorkingHours` validation, `Friday-WorkingHours-Afternoon-DDos` test) with explicit `benign_fpr` reporting (`README.md`).
+
 ## [2.0.1] - 2026-12-23
 
 ### Added

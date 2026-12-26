@@ -66,6 +66,9 @@ class ResponseEngine:
         emergency_disable_path: str | Path = EMERGENCY_DISABLE_FILE,
         quarantine_dir: str | Path = QUARANTINE_DIR,
         audit_log_path: str | Path = AUDIT_LOG_PATH,
+        max_auto_actions_per_window: int = 2,
+        auto_window_seconds: float = 600.0,
+        auto_failure_trip_count: int = 3,
     ) -> None:
         self._storage = storage
         self._incidents = incidents
@@ -77,6 +80,11 @@ class ResponseEngine:
         self.audit = audit_log or AuditLog(audit_log_path)
         self._mode_config_path = Path(mode_config_path)
         self._emergency_file = Path(emergency_disable_path)
+        self._max_auto_per_window = max(1, int(max_auto_actions_per_window))
+        self._auto_window_seconds = max(10.0, float(auto_window_seconds))
+        self._auto_failure_trip_count = max(1, int(auto_failure_trip_count))
+        self._auto_exec_timestamps: list[float] = []
+        self._consecutive_auto_failures: int = 0
         self._lock = threading.Lock()
         self._exec_lock = threading.RLock()
         self._action_locks_guard = threading.Lock()
@@ -320,8 +328,55 @@ class ResponseEngine:
             )
             return decision, action_record
 
-        # decision.outcome == "execute" (AUTO policy satisfied)
-        return decision, self._execute_and_record(action_record, actor="aurora-auto")
+        # decision.outcome == "execute" (AUTO policy satisfied) — enforce blast-radius rate cap!
+        now_m = time.monotonic()
+        with self._lock:
+            cutoff = now_m - self._auto_window_seconds
+            self._auto_exec_timestamps = [ts for ts in self._auto_exec_timestamps if ts >= cutoff]
+            rate_limited = len(self._auto_exec_timestamps) >= self._max_auto_per_window
+        if rate_limited:
+            downgraded = PolicyDecision(
+                "require_approval",
+                decision.action_type,
+                (
+                    f"AUTO rate-limited (max {self._max_auto_per_window} autonomous actions per "
+                    f"{int(self._auto_window_seconds)}s); downgraded to operator approval."
+                ),
+                checks_passed=decision.checks_passed,
+                checks_failed=[*decision.checks_failed, "auto_rate_limit_reached"],
+            )
+            self._save_action(action_record)
+            self._incidents.update_response_status(incident.id, "pending_approval")
+            self.audit.append(
+                event_type="pending",
+                mode=current_mode,
+                incident_id=incident.id,
+                action_id=action_record.action_id,
+                action_type=action_record.action_type,
+                summary=downgraded.reason,
+                details={"target": target},
+            )
+            return downgraded, action_record
+
+        result = self._execute_and_record(action_record, actor="aurora-auto")
+        should_trip = False
+        with self._lock:
+            if result.status == "executed":
+                self._auto_exec_timestamps.append(time.monotonic())
+                self._consecutive_auto_failures = 0
+            elif result.status == "failed":
+                self._consecutive_auto_failures += 1
+                should_trip = self._consecutive_auto_failures >= self._auto_failure_trip_count
+        if should_trip:
+            LOGGER.error(
+                "Tripping emergency disable after %d consecutive AUTO failures",
+                self._auto_failure_trip_count,
+            )
+            try:
+                self.emergency_disable(actor="aurora-circuit-breaker", revert_active=False)
+            except RuntimeError as exc:
+                LOGGER.error("Circuit-breaker panic persistence failed: %s", exc)
+        return decision, result
 
     def propose_action(
         self,
@@ -564,6 +619,11 @@ class ResponseEngine:
                 raise
             self._save_action(record)
             self._incidents.update_response_status(record.incident_id, "reverted")
+            should_trip = False
+            if actor != "aurora-ttl" and record.mode == "AUTO":
+                with self._lock:
+                    self._consecutive_auto_failures += 1
+                    should_trip = self._consecutive_auto_failures >= self._auto_failure_trip_count
             self.audit.append(
                 event_type="undo",
                 mode=self.mode,
@@ -574,6 +634,15 @@ class ResponseEngine:
                 summary=f"Reverted {record.action_type} ({record.action_id})",
                 details={"undo_metadata": record.undo_metadata},
             )
+            if should_trip:
+                LOGGER.error(
+                    "Tripping emergency disable after %d consecutive AUTO failures/reverts",
+                    self._auto_failure_trip_count,
+                )
+                try:
+                    self.emergency_disable(actor="aurora-circuit-breaker", revert_active=False)
+                except RuntimeError as exc:
+                    LOGGER.error("Circuit-breaker panic persistence failed: %s", exc)
             return record
 
     def expire_timed_actions(self, *, now_epoch: Optional[float] = None) -> int:

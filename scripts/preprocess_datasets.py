@@ -143,8 +143,10 @@ def _split_counts(assignments: dict[str, str]) -> dict[str, int]:
     }
 
 
-def classify_network_label(label: object) -> tuple[str, str]:
+def classify_network_label(label: object) -> tuple[str, str] | None:
     text = _clean_label(label).upper()
+    if not text or text in {"NAN", "NONE", "NULL", "N/A"}:
+        return None
     if text == "BENIGN":
         return "benign", "benign"
     if "DDOS" in text:
@@ -161,7 +163,7 @@ def classify_network_label(label: object) -> tuple[str, str]:
         return "attack", "infiltration"
     if any(tok in text for tok in ("WEB", "XSS", "SQL")):
         return "attack", "web_attack"
-    return "attack", "other"
+    return None
 
 
 def process_sweat(zip_path: Path, output: Path, limit: int | None = None) -> tuple[int, dict]:
@@ -294,7 +296,10 @@ def process_cicids(zip_path: Path, output: Path, limit: int | None = None) -> tu
                 run_id = Path(name).stem
                 for sequence_index, (_, row) in enumerate(frame.iterrows()):
                     source_label = _clean_label(row[label_column])
-                    label, family = classify_network_label(source_label)
+                    classified = classify_network_label(source_label)
+                    if classified is None:
+                        continue
+                    label, family = classified
                     record = {
                         "timestamp": row.get("Timestamp"),
                         "source": "cicids2017",

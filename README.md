@@ -10,7 +10,7 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/Fally00/Aurora-ML/ci.yml?branch=main&style=flat-square&label=CI&logo=githubactions&logoColor=white)](https://github.com/Fally00/Aurora-ML/actions/workflows/ci.yml)
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0ea5e9?style=flat-square&logo=windows&logoColor=white)
 ![Python](https://img.shields.io/badge/Python-3.12-1e293b?style=flat-square&logo=python&logoColor=38bdf8)
-![Tests](https://img.shields.io/badge/Tests-210%20Passed-10b981?style=flat-square)
+![Tests](https://img.shields.io/badge/Tests-220%20Passed-10b981?style=flat-square)
 ![Default Mode](https://img.shields.io/badge/Default%20Posture-OBSERVE%20(Safe)-0f172a?style=flat-square)
 ![ML Runtime](https://img.shields.io/badge/ML%20Runtime-Pure%20NumPy%20%7C%20Zero%20Pickle-6366f1?style=flat-square)
 
@@ -294,9 +294,10 @@ Measured on a 24-logical-CPU Windows 11 laptop (**NVIDIA GeForce RTX 5050 Laptop
 Evaluated under strict leakage-free group splits (`Data/datasets/preprocessing_manifest.json`, 40k sampled rows per split, saved as SHA-256-verified JSON+NPZ):
 
 - **SWEAT Resource Classifier** (`cpu` / `disk` / `memory`, 476 unseen runs): `61.4%` test accuracy, `0.613` macro-F1 (val `58.5%` / `0.566`).
-- **CICIDS-2017 Network Intrusion** (strict capture-file group split, `Data/datasets/external_training_report.json`):
-  - **Validation** (`Friday-WorkingHours-Afternoon-PortScan`, 20k sample): `89.3%` accuracy, `0.886` macro-F1, `99.9%` attack recall, `75.0%` benign recall.
-  - **Test — failed / degenerate split** (`Thursday-WorkingHours-Afternoon-Infilteration`, 20k sample): **`0.0` attack recall**, **`0.0` attack precision**, **`0.362` macro-F1**, and **`56.8%` overall accuracy**. The deterministic filename-hash split placed the single infiltration capture file as the entire test set (`288,566` benign / **`36` attack = `0.012%`**). The model **caught zero attacks** in the test sample and **falsely flagged ~43.2% of benign traffic** (`benign` recall `56.8%`). This linear softmax model is **not** used in Aurora's live endpoint detection pipeline and is retained strictly as an honest offline benchmark artifact demonstrating both unseen-attack failure and the danger of unstratified group splits.
+- **CICIDS-2017 Network Intrusion** (cleaned capture-day group split, `Data/datasets/external_training_report.json`; **288,602** corrupted `'nan'` rows dropped from `Thursday-WorkingHours-Morning-WebAttacks`):
+  - **Validation** (`Tuesday-WorkingHours`, unseen `brute_force`, 39,999 sample / 1,970 attack): `70.9%` accuracy, `0.447` macro-F1, `21.4%` attack recall, `4.0%` attack precision, **`26.6%` benign FPR**.
+  - **Test** (`Friday-WorkingHours-Afternoon-DDos`, unseen `ddos`, 26,666 sample / 14,403 attack): `72.5%` accuracy, `0.724` macro-F1, **`62.4%` attack recall**, **`82.4%` attack precision**, **`15.7%` benign FPR**.
+  - *(History note: an earlier revision scored `0.0` attack recall / `0.362` macro-F1 / `43.2%` benign FPR because 288,602 `'nan'` rows were mislabeled as `"attack"` and a filename-hash split placed the 36-attack Infiltration file as the entire test set. Both bugs are now fixed in `scripts/preprocess_datasets.py` and `scripts/train_external_models.py`.)* This offline linear softmax model is **not** used in Aurora's live endpoint detection pipeline.
 
 ---
 
@@ -311,7 +312,7 @@ Evaluated under strict leakage-free group splits (`Data/datasets/preprocessing_m
 | Workload Engine + Probationary Guard + Persistent Drift Freeze | Yes | Drift freeze across restarts, rollback | Live benchmark ticks | Labeled 5-workload recordings |
 | Local Pure-NumPy ML + SHA-256 Registry + Purged Splits | Yes | Tamper/pickle rejection, rollback | `0.26 ms` mean inference | Multi-day host calibration |
 | Priority-Fair DefenseEngine (SQLite Alert Spillover + Anti-Starvation) | Yes | Spillover fairness, stuck-worker timeout | SQLite persistence + IPC | Adversarial red-team VM |
-| Response Engine + HMAC Vault + Fail-Closed Identity + Serialized Panic | Yes | Adversarial suite (`210 passed`) | Live quarantine vault + Win32 ACLs | Elevated live `netsh` + VM red-team |
+| Response Engine + HMAC Vault + Fail-Closed Identity + Serialized Panic | Yes | Adversarial suite (`220 passed`) | Live quarantine vault + Win32 ACLs | Elevated live `netsh` + VM red-team |
 | Desktop GUI, Win32 Tray, Loopback IPC (Admin takeover + async LLM verify), Textual TUI, `--onedir` Bundle | Yes | IPC auth, slim CLI, CI Windows & Linux | `dist\Aurora\Aurora.exe` + `aurora-cli.exe` | Code-signed release distribution |
 | Aurora-4B GPU Assistant & QLoRA/Colab Pipeline | Yes | SafetyPolicy dataset gate, single-spawn lock, Win32 Job Object | Live `Aurora-4B-Defender-Q4_K_M.gguf` on RTX 5050 (`2.7 GB` VRAM, `~1.9s` replies, `0 MB` unload) | Extended multi-hour chat soak |
 

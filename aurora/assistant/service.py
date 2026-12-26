@@ -15,6 +15,7 @@ from aurora.assistant.context import (
     SafeContextBuilder,
     needs_host_telemetry,
 )
+from aurora.assistant.status_tools import detect_status_topics
 from aurora.assistant.grounded import AssistantReply, GroundedAssistant
 from aurora.assistant.installer import LLMInstaller
 from aurora.assistant.policy import ActionProposal, AssistantPolicy, GovernorDecision
@@ -137,10 +138,15 @@ class AssistantService:
             return reply
 
         include_telemetry = needs_host_telemetry(question)
+        status_topics = detect_status_topics(question)
         ctx_chars, hist_chars = self._prompt_char_budgets()
         q_cost = len(question) + 32
-        if include_telemetry:
-            sys_content = SYSTEM_PROMPT + "\n\n" + self.context.render_prompt_block(max_chars=ctx_chars)
+        if include_telemetry or status_topics:
+            sys_content = (
+                SYSTEM_PROMPT
+                + "\n\n"
+                + self.context.render_prompt_block(max_chars=ctx_chars, status_topics=status_topics)
+            )
             hist_budget = max(0, hist_chars - q_cost)
         else:
             sys_content = GENERAL_SYSTEM_PROMPT
@@ -157,8 +163,10 @@ class AssistantService:
         except LLMContextOverflowError as exc:
             LOGGER.info("Prompt exceeded LLM context (%s); retrying with compact context", exc)
             retry_sys = (
-                SYSTEM_PROMPT + "\n\n" + self.context.render_prompt_block(max_chars=1000, compact=True)
-                if include_telemetry
+                SYSTEM_PROMPT
+                + "\n\n"
+                + self.context.render_prompt_block(max_chars=1000, compact=True, status_topics=status_topics[:2])
+                if (include_telemetry or status_topics)
                 else GENERAL_SYSTEM_PROMPT
             )
             compact_messages: list[dict[str, str]] = [
