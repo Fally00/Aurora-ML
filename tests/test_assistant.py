@@ -141,21 +141,22 @@ class TestInstallerAndGpuWorkerLifecycle:
             health_probe=lambda _url, _key: True,
         )
 
-        dec = mgr.ensure_loaded(workload="browsing")
-        assert dec.allowed is True
-        assert mgr.is_running is True
-        assert spawned and "--n-gpu-layers" in spawned[0].cmd and "999" in spawned[0].cmd
-        assert "--host" in spawned[0].cmd and "127.0.0.1" in spawned[0].cmd
+        with patch("aurora.assistant.worker._is_elevated", return_value=False):
+            dec = mgr.ensure_loaded(workload="browsing")
+            assert dec.allowed is True
+            assert mgr.is_running is True
+            assert spawned and "--n-gpu-layers" in spawned[0].cmd and "999" in spawned[0].cmd
+            assert "--host" in spawned[0].cmd and "127.0.0.1" in spawned[0].cmd
 
-        # Switching to gaming immediately force-unloads worker!
-        assert mgr.handle_workload_change("gaming") is True
-        assert mgr.is_running is False
-        assert spawned[0].poll() == 0
+            # Switching to gaming immediately force-unloads worker!
+            assert mgr.handle_workload_change("gaming") is True
+            assert mgr.is_running is False
+            assert spawned[0].poll() == 0
 
-        # Reload and test idle timeout unload
-        assert mgr.ensure_loaded(workload="idle").allowed is True
-        assert mgr.check_idle_timeout(now_monotonic=time.monotonic() + 120.0) is True
-        assert mgr.is_running is False
+            # Reload and test idle timeout unload
+            assert mgr.ensure_loaded(workload="idle").allowed is True
+            assert mgr.check_idle_timeout(now_monotonic=time.monotonic() + 120.0) is True
+            assert mgr.is_running is False
 
     @pytest.mark.skipif(os.name != "nt", reason="Win32 Job Object is Windows-specific")
     def test_win32_job_object_kills_child_on_close(self) -> None:
@@ -374,12 +375,14 @@ class TestProposalSafetyAndUiCliIntegration:
         )
 
         results = []
-        t1 = threading.Thread(target=lambda: results.append(worker.ensure_loaded(workload="idle")))
-        t2 = threading.Thread(target=lambda: results.append(worker.ensure_loaded(workload="idle")))
-        t1.start()
-        t2.start()
-        t1.join(timeout=5.0)
-        t2.join(timeout=5.0)
+        # Pin unelevated mode: elevated CI runners (e.g. windows-latest) rightly reject tmp_path ACLs.
+        with patch("aurora.assistant.worker._is_elevated", return_value=False):
+            t1 = threading.Thread(target=lambda: results.append(worker.ensure_loaded(workload="idle")))
+            t2 = threading.Thread(target=lambda: results.append(worker.ensure_loaded(workload="idle")))
+            t1.start()
+            t2.start()
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
 
         assert len(results) == 2 and all(r.allowed for r in results)
         assert len(spawned) == 1, f"Expected single llama-server spawn, got {len(spawned)}"
@@ -441,7 +444,8 @@ class TestProposalSafetyAndUiCliIntegration:
                 popen_factory=lambda cmd, **_kw: _FakeWorkerProc(cmd),
                 health_probe=lambda _u, _k: True,
             )
-            assert worker.ensure_loaded(workload="browsing").allowed is True
+            with patch("aurora.assistant.worker._is_elevated", return_value=False):
+                assert worker.ensure_loaded(workload="browsing").allowed is True
             err_body = json.dumps({
                 "error": {
                     "code": 400,
